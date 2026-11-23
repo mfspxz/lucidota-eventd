@@ -1,0 +1,122 @@
+# NOT APPLIED — owner review required. Do not apply to the running daemon's tree
+# without a planned restart. Against ~/workspace/eventd/src/main.rs
+# (binary sha256 b5af54824b74ad2803ab4f282d50eb6fd47d672c38a3fa6320b278621f2a8f1f).
+#
+# Purpose: make the NEXT silent death diagnosable.
+#  1. Signal witness: eventd installs no signal handlers today, so SIGTERM /
+#     SIGINT / SIGHUP kill it with zero log trace by design. Log the signal at
+#     ERROR, then exit with the conventional 128+signo code.
+#  2. Heartbeat memory trail: every heartbeat cycle also writes
+#     state/heartbeat.mem (own RSS + system MemAvailable), so a death leaves a
+#     <=30s-old memory snapshot next to the heartbeat the watchdog already reads.
+#     The heartbeat file format itself is untouched (mtime + content consumers
+#     unaffected).
+#  3. Non-panicking stdout mirror: emit() uses println!, which panics when the
+#     write fails (the 2026-11-20 EDQUOT death). A failed mirror write must
+#     never kill a watch task.
+
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -394,8 +394,12 @@ impl Ctx {
+         }
+         // stdout mirror for a supervising parent (protocol surface — stays
+         // on stdout; tracing goes to stderr so the two never mix).
+-        println!("{}", line);
++        // Never println!: it panics on write error (full disk / closed pipe),
++        // which silently kills the calling watch task. A lost mirror line is
++        // acceptable; a dead watch is not.
++        {
++            use std::io::Write as _;
++            let _ = std::io::stdout().write_all(format!("{}\n", line).as_bytes());
++        }
+         debug!("event dispatched to outbox");
+         if let Some(wh) = &self.webhook {
+             let wh = wh.clone();
+@@ -667,14 +671,40 @@ async fn spawn_watches(ctx: Arc<Ctx>) -> Vec<tokio::task::JoinHandle<()>> {
+     hs
+ }
+ 
++/// (own RSS kB, system MemAvailable kB) from /proc; (0, 0) on any read error.
++fn mem_snapshot() -> (u64, u64) {
++    let mut rss = 0u64;
++    if let Ok(s) = std::fs::read_to_string("/proc/self/status") {
++        for l in s.lines() {
++            if let Some(v) = l.strip_prefix("VmRSS:") {
++                rss = v
++                    .trim()
++                    .trim_end_matches(" kB")
++                    .trim()
++                    .parse()
++                    .unwrap_or(0);
++            }
++        }
++    }
++    let mut avail = 0u64;
++    if let Ok(s) = std::fs::read_to_string("/proc/meminfo") {
++        for l in s.lines() {
++            if let Some(v) = l.strip_prefix("MemAvailable:") {
++                avail = v
++                    .trim()
++                    .trim_end_matches(" kB")
++                    .trim()
++                    .parse()
++                    .unwrap_or(0);
++            }
++        }
++    }
++    (rss, avail)
++}
++
+ async fn heartbeat_task(ctx: Arc<Ctx>) {
+     let p = expand(&ctx.cfg.heartbeat_path);
+     if let Some(parent) = p.parent() {
+         let _ = tokio::fs::create_dir_all(parent).await;
+     }
++    let memp = ctx.state_dir.join("heartbeat.mem");
+     loop {
+         let _ = tokio::fs::write(&p, now_iso()).await;
++        // Memory trail for post-mortem diagnosis: if this process dies
++        // silently, heartbeat.mem holds its RSS and the system's available
++        // memory from at most one heartbeat interval before the death.
++        let (rss_kb, avail_kb) = mem_snapshot();
++        let _ = tokio::fs::write(
++            &memp,
++            format!(
++                "{{\"ts\":\"{}\",\"rss_kb\":{},\"mem_available_kb\":{}}}\n",
++                now_iso(),
++                rss_kb,
++                avail_kb
++            ),
++        )
++        .await;
+         sleep(Duration::from_secs(ctx.cfg.heartbeat_secs.max(10))).await;
+     }
+ }
+@@ -830,6 +860,32 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
+     info!(
+         watches = cfg.watch.len(),
+         state_dir = %cfg.state_dir,
+         webhook = !cfg.webhook_url.trim().is_empty(),
+         "eventd starting"
+     );
++    // Signal witness: without handlers, SIGTERM/SIGINT/SIGHUP terminate this
++    // process with no log line at all (both 2026-11-22 deaths were traceless
++    // for exactly this reason). Log the signal, then exit 128+signo so the
++    // supervisor's records also carry the cause. SIGKILL cannot be witnessed
++    // in-process; heartbeat.mem + the governor are the evidence path there.
++    tokio::spawn(async {
++        use tokio::signal::unix::{signal, SignalKind};
++        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
++        let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
++        let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
++        let (name, code) = tokio::select! {
++            _ = term.recv() => ("SIGTERM", 143),
++            _ = int.recv() => ("SIGINT", 130),
++            _ = hup.recv() => ("SIGHUP", 129),
++        };
++        error!(signal = name, "eventd killed by signal — terminating");
++        std::process::exit(code);
++    });
+     loop {
+         let ctx = Arc::new(Ctx {
+             cfg: cfg.clone(),

@@ -1,0 +1,31 @@
+# NOT APPLIED — owner review required. Against ~/workspace/bin/resource-governor.sh
+# (unchanged on disk since 2026-10-26).
+#
+# Purpose: the armor loop currently fails in total silence. Its structure —
+#   echo -1000 > oom_score_adj 2>/dev/null && log "armored ..."
+# with the else branch covering only the [ -w ] test — means a failed WRITE
+# (after a passing writability test) produces no log line in either sink.
+# Verified live 2026-11-22: the running daemon's oom_score_adj is 0 and zero
+# "armored"/"cant armor" lines exist in the entire retained outbox history or
+# /var/log/resource-governor.log, i.e. eventd has been running UNARMORED while
+# every record implied the armor existed. Make success verified and failure loud.
+
+--- a/resource-governor.sh
++++ b/resource-governor.sh
+@@ -24,11 +24,14 @@ avail() { awk '/^MemAvailable:/{print $2}' /proc/meminfo; }
+ 
+ for p in $(pgrep -f 'eventd --daemon' 2>/dev/null); do
+-  if [ -w "/proc/$p/oom_score_adj" ]; then
+-    echo -1000 >"/proc/$p/oom_score_adj" 2>/dev/null && log "armored eventd pid=$p"
++  # Verify the write landed; the old form logged nothing when the write
++  # itself failed (2>/dev/null + && with no else for that path).
++  if echo -1000 >"/proc/$p/oom_score_adj" 2>/dev/null \
++     && [ "$(cat "/proc/$p/oom_score_adj" 2>/dev/null)" = "-1000" ]; then
++    log "armored eventd pid=$p"
+   else
+-    log "cant armor pid=$p (no perms)"
++    log "ARMOR FAILED pid=$p adj=$(cat "/proc/$p/oom_score_adj" 2>/dev/null || echo unreadable)"
+   fi
+ done
+ 
+ a="$(avail)"; [ -n "${a:-}" ] || { log "no MemAvailable, bailing"; exit 0; }

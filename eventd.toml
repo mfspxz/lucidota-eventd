@@ -1,0 +1,469 @@
+# eventd configuration — the local event bus.
+# Watches fire actions as subprocesses (no agent turn woken). Every fired
+# event is appended to the outbox; hooks poll the outbox and wake an agent
+# only when judgment is needed.
+
+state_dir = "~/workspace/eventd/state"
+outbox = "~/workspace/eventd/state/events.jsonl"
+heartbeat_path = "~/workspace/eventd/state/heartbeat"
+heartbeat_secs = 30
+
+# --- lane monitor: was a 5-min cron burning ~288 worker turns/day.
+# Now: eventd runs the check as a subprocess; only exit 2 (new alert)
+# becomes an event. Silence costs nothing.
+[[watch]]
+id = "lane"
+kind = "interval"
+every_secs = 300
+run = "python3 ~/workspace/tentacle-corp/tools/lane-monitor.py"
+fire_on_exit = [2]
+emit_kind = "lane.alert"
+action_timeout_secs = 120
+
+# --- corpus diff: was a 03:50 daily cron. Now: fires when corpus.db changes.
+[[watch]]
+id = "corpus"
+kind = "file"
+paths = ["~/workspace/tentacle-corp/city-os/corpus/corpus.db"]
+debounce_secs = 15
+run = "for t in free-tier pedicab-market cutecity-intel; do python3 ~/workspace/tentacle-corp/city-os/corpus/corpus.py diff --topic $t; done"
+emit_kind = "corpus.diff"
+action_timeout_secs = 120
+
+# --- geppetto wave trigger: was hourly-cron-only. Now: fires on source
+# change (same WATCH_FILES + WATCH_TREE as wave_delta.py, minus hidden_files
+# outputs). The hourly cron stays as the 6h-staleness backstop per doctrine.
+[[watch]]
+id = "geppetto"
+kind = "file"
+paths = ["~/workspace/system/geppetto-wave.py", "~/workspace/free-stack/workers/ai-router.js"]
+recursive_paths = ["~/workspace/tentacle-corp"]
+ignore_dirs = ["hidden_files", "target", ".git", "__pycache__", "node_modules", ".venv"]
+debounce_secs = 120
+run = "python3 ~/workspace/system/geppetto-wave.py"
+emit_kind = "geppetto.wave"
+action_timeout_secs = 1800
+
+# --- rust rebuild: was nightly-cron-only. Now: rebuilds on source change.
+# The 22:00 rust-nightly cron stays as the nightly verify/report backstop
+# (Zackary's standing order).
+[[watch]]
+id = "rust-src"
+kind = "file"
+paths = ["~/workspace/proof-ledger/rs/src", "~/workspace/indy-reads/src"]
+ignore_dirs = ["target"]
+debounce_secs = 180
+run = "export PATH=\"$HOME/.cargo/bin:$PATH\"; cd ~/workspace/proof-ledger/rs && cargo build --release 2>&1 | tail -2 && cp -f target/release/pl ~/workspace/proof-ledger/pl && echo REBUILT"
+emit_kind = "rust.rebuild"
+action_timeout_secs = 900
+
+# --- ledger tail: pattern-matched ledger rows become events.
+# (reserved for alert routing; currently emit-only, no action)
+[[watch]]
+id = "ledger-alerts"
+kind = "ledger"
+path = "~/ledger/ledger-0001.jsonl"
+pattern = "\"verdict\": \"alert\""
+run = "true"
+emit_kind = "ledger.alert"
+
+# --- compute snapshot: recurring insurance for uncommitted compute/ work.
+# Born from the 20:51Z reset incident (wave-8 one-off checkpoint promoted
+# to a recurring hook in wave-12). The script no-ops cheaply when the tree
+# is unchanged (signature check, ~0.2s); exit 2 (new snapshot captured)
+# becomes a compute.snapshot event in the outbox. Read-only to the repo.
+[[watch]]
+id = "compute-snapshot"
+kind = "interval"
+every_secs = 600
+run = "bash ~/workspace/bin/checkpoint-compute.sh"
+fire_on_exit = [2]
+emit_kind = "compute.snapshot"
+# 2026-10-10: raised 900 -> 2700. Capture set grew to ~8000 files; the
+# script's per-file subprocess spawning (cp/sha256sum/cut per file) now
+# exceeds 900s. Timeout alerts are a symptom; the real fix (batch the
+# per-file ops in checkpoint-compute.sh) is queued for a build wave.
+action_timeout_secs = 2700
+
+# --- vault autopsy: when the transcript-secret vault grows, enrich + import
+# new records into KeePassXC. Idempotent via state file; silence on no-op.
+[[watch]]
+id = "vault-kpxc"
+kind = "file"
+paths = ["~/workspace/recovery/.transcript-secrets.json"]
+debounce_secs = 30
+run = "python3 ~/workspace/bin/vault-export.py ~/workspace/recovery/.transcript-secrets.json ~/workspace/user/files ~/workspace/recovery/vault-enriched.json && python3 ~/workspace/bin/vault-to-keepassxc.py --db ~/workspace/recovery/transcript-secrets.kdbx --key-file ~/workspace/recovery/.transcript-secrets.key --enriched ~/workspace/recovery/vault-enriched.json --state ~/workspace/recovery/.kpxc-state.json --group transcript-secrets"
+emit_kind = "vault.kpxc_import"
+action_timeout_secs = 300
+
+# --- redteam: adversarial battery as EVENT-CHAINED waves (NOT timers).
+# Automation failure #18 (2026-10-09): this loop was briefly two timer
+# crons — created and removed within the hour per Zack's standing
+# "timers fuck off" order. Waves fire on CODE CHANGES under the mesh
+# sources; findings (exit 2) and analyst-review-due (exit 3) become
+# redteam.wave events that wake the driver via the redteam-wave-done hook.
+# Silence (exit 0) costs nothing. governance-check.sh inside cycle.sh
+# refuses to run if a timer cron ever references the loop again.
+[[watch]]
+id = "redteam-src"
+kind = "file"
+recursive_paths = ["~/workspace/pouw-mesh/rs/src", "~/workspace/cutecity/rust/crates/cute-guard/src"]
+ignore_dirs = ["target"]
+debounce_secs = 180
+run = "export PATH=\"$HOME/.cargo/bin:$PATH\"; ~/workspace/pouw-mesh/redteam/cycle.sh"
+fire_on_exit = [2, 3]
+emit_kind = "redteam.wave"
+action_timeout_secs = 600
+
+# --- forks upstream: fires ONLY when an upstream HEAD SHA changes.
+# Replaces the forks-daily-sync timer cron (failure #23 — timers fuck off).
+# The sync itself runs when this event wakes an agent, never on a schedule.
+[[watch]]
+id = "forks-upstream"
+kind = "interval"
+every_secs = 3600
+run = "bash ~/workspace/forks/check-upstream.sh"
+fire_on_exit = [2]
+emit_kind = "forks.upstream"
+action_timeout_secs = 120
+
+# --- gmail incoming: IMAP IDLE watcher appends reply triggers here; every
+# append becomes a gmail.incoming outbox event -> eventd-alerts wakes agent.
+[[watch]]
+id = "gmail-incoming"
+kind = "file"
+paths = ["~/workspace/goals/bougie-apartment-fund/files/1000-today/pipeline/triggers/gmail-incoming.jsonl"]
+debounce_secs = 5
+run = "tail -n 5 ~/workspace/goals/bougie-apartment-fund/files/1000-today/pipeline/triggers/gmail-incoming.jsonl"
+emit_kind = "gmail.incoming"
+action_timeout_secs = 30
+
+# --- hypertimeline prior-art triggers (Zack 2026-10-10: NO POLL — event-driven).
+# When an audit finishes, a red-team wave finishes, or a major problem is solved,
+# the detector script (stateful, gap-tolerant) decides whether a REAL completion
+# happened and prints {"completion": true|false, ...}. The file watch always
+# emits; eventd-alerts wakes an agent only on completion:true events.
+# The woken worker runs the hts hypertimeline search and writes the PRIOR-ART note.
+# --- checkpoint-vault refresh: event-driven OOB checkpoint (brutal-audit
+# rollout round 3, lane 5). NO TIMERS — the refresh is owned by the event bus.
+# Fires when the falsification chain grows; the refresh action pins seq +
+# head_hash + legacy_prefix_sha256 (+ proof-ledger head) into
+# ~/workspace/checkpoint-vault/ (NOT a git repo, outside all pipeline write
+# paths, 555/444 tripwire). The action script fails closed on any pipeline
+# reference to the vault (write-path guard). Exit 2 (new bundle written)
+# becomes a checkpoint.refresh outbox event; exit 0 is a silent no-op
+# (tail already pinned); any other nonzero exit becomes watch.error.
+# The event is informational — eventd-alerts does not wake an agent for it.
+[[watch]]
+id = "checkpoint-refresh"
+kind = "file"
+paths = ["~/workspace/compute/falsification.jsonl"]
+debounce_secs = 180
+run = "python3 ~/workspace/bin/checkpoint-vault-refresh.py"
+fire_on_exit = [2]
+emit_kind = "checkpoint.refresh"
+action_timeout_secs = 120
+
+[[watch]]
+id = "hypertimeline-audit"
+kind = "file"
+recursive_paths = ["~/workspace/dogfood/audit"]
+debounce_secs = 60
+run = "bash ~/workspace/bin/hypertimeline-detect.sh audit"
+emit_kind = "hypertimeline.audit-done"
+action_timeout_secs = 60
+
+[[watch]]
+id = "hypertimeline-scoreboard"
+kind = "file"
+paths = ["~/workspace/dogfood/track-j/SWARM-SCOREBOARD.md"]
+debounce_secs = 60
+run = "bash ~/workspace/bin/hypertimeline-detect.sh scoreboard"
+emit_kind = "hypertimeline.wave-done"
+action_timeout_secs = 60
+
+[[watch]]
+id = "hypertimeline-falsification"
+kind = "file"
+paths = ["~/workspace/compute/falsification.jsonl"]
+debounce_secs = 60
+run = "bash ~/workspace/bin/hypertimeline-detect.sh falsification"
+emit_kind = "hypertimeline.fix-done"
+action_timeout_secs = 60
+
+[[watch]]
+id = "hypertimeline-worklogs"
+kind = "file"
+paths = ["~/workspace/adversarial/WORK-LOG.md", "~/workspace/apk-build/WORK-LOG.md", "~/workspace/batch-compile/WORK-LOG.md", "~/workspace/graph-recalibration/WORK-LOG.md", "~/workspace/lifelog/WORK-LOG-2026-10-07.md", "~/workspace/marketplace/WORK-LOG.md", "~/workspace/tentacle-corp/infra/heartbeat/WORK-LOG.md"]
+debounce_secs = 60
+run = "bash ~/workspace/bin/hypertimeline-detect.sh worklogs"
+emit_kind = "hypertimeline.wave-done"
+action_timeout_secs = 60
+
+# --- canary tripwires (2026-10-11, security-ir): honeypot files; any
+# modification fires a ledger alert -> ledger.alert -> eventd-alerts wakes agent.
+# Event-driven only; no timers.
+[[watch]]
+id = "canary-aws"
+kind = "file"
+paths = ["~/.aws/credentials"]
+debounce_secs = 5
+run = "bash ~/workspace/security-tools/bin/canary-trip.sh CANARY-001 ~/.aws/credentials"
+emit_kind = "canary.trip"
+action_timeout_secs = 30
+
+[[watch]]
+id = "canary-env"
+kind = "file"
+paths = ["~/.canary/.env.canary"]
+debounce_secs = 5
+run = "bash ~/workspace/security-tools/bin/canary-trip.sh CANARY-002 ~/.canary/.env.canary"
+emit_kind = "canary.trip"
+action_timeout_secs = 30
+
+[[watch]]
+id = "canary-wallet"
+kind = "file"
+paths = ["~/.canary/wallet-seed-canary.txt"]
+debounce_secs = 5
+run = "bash ~/workspace/security-tools/bin/canary-trip.sh CANARY-003 ~/.canary/wallet-seed-canary.txt"
+emit_kind = "canary.trip"
+action_timeout_secs = 30
+
+[[watch]]
+id = "canary-ssh"
+kind = "file"
+paths = ["~/.canary/id_canary_deploy"]
+debounce_secs = 5
+run = "bash ~/workspace/security-tools/bin/canary-trip.sh CANARY-004 ~/.canary/id_canary_deploy"
+emit_kind = "canary.trip"
+action_timeout_secs = 30
+
+# --- resource governor: RAM + disk guard (Zack's order 2026-10-11).
+# Interval watch; script is deterministic: kills only on RAM critical
+# (<600MB avail, protected daemons exempt), disk is warn-only (never
+# auto-deletes). Exit 2 becomes a resource.alert event in the outbox.
+[[watch]]
+id = "resource-governor"
+kind = "interval"
+every_secs = 60
+run = "bash ~/workspace/bin/resource-governor.sh"
+fire_on_exit = [2]
+emit_kind = "resource.alert"
+action_timeout_secs = 60
+
+# --- capreg supervision (2026-10-27, GAP-BOOT-001 close-out).
+# Interval-change watch, not a cron: the guard is a no-op (exit 0) while
+# /health answers, and only restarts + emits capreg.recovered when dead.
+# Exit 2 becomes a capreg.recovered event in the outbox; exit 3 is a
+# watch.error (guard failed) — both visible, neither silent.
+[[watch]]
+id = "capreg-sock"
+kind = "interval"
+every_secs = 120
+run = "bash ~/workspace/capability-registry/capreg-guard.sh"
+fire_on_exit = [2, 3]
+emit_kind = "capreg.recovered"
+action_timeout_secs = 60
+
+# --- friends replies (2026-11-18, Zack's order): week-long Messenger
+# dialogues as Zack (Keri, Ken, Andrew, Isla, Julia). Interval-change watch,
+# NOT a cron: the check script exits 2 only when a NEW inbound message
+# landed in one of the five threads; exit 0 is a silent no-op. The
+# friends-reply-watch hook wakes a worker on friends.reply events. The
+# script self-expires after 2026-11-25; remove this watch then.
+# DISABLED 2026-11-19 02:12 CST — Zack: turn OFF all Messenger polls until he says turn em on.
+# [[watch]]
+# id = "friends-reply"
+# kind = "interval"
+# every_secs = 1200
+# run = "bash ~/workspace/friends-graph/check-replies.sh"
+# fire_on_exit = [2]
+# emit_kind = "friends.reply"
+# action_timeout_secs = 120
+
+# --- cancan broads: live board refresh (2026-11-18, event-driven).
+# Replaces the cancan-broads-refresh 10-min timer cron per Zack's standing
+# no-timers doctrine (failures #18/#23). Fires on any change to the board's
+# data sources; the updater regenerates status.json deterministically as
+# the watch action; the cancan-refresh hook wakes an agent to merge live
+# agents + push the snapshot to the Space. Debounce 120s: max one fire per
+# ~4 min during sustained activity (debounce wait + post-fire cooldown),
+# silence when idle. The updater writes only into ~/workspace/cancan-broads/
+# (not a watched path), so no self-trigger loop.
+[[watch]]
+id = "cancan-data"
+kind = "file"
+paths = ["~/ledger/ledger-0001.jsonl", "~/workspace/drive-archive-embed/BUILD_LEDGER.md", "~/workspace/drive-archive-embed/work/coverage.json", "~/workspace/drive-archive-embed/work/embed6_out0.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out1.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out2.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out3.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out4.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out5.jsonl.tmp"]
+recursive_paths = ["~/workspace/organelle/factory/jobs"]
+ignore_dirs = ["target", ".git", "__pycache__"]
+debounce_secs = 120
+run = "bash ~/workspace/cancan-broads/bin/update-status.sh"
+emit_kind = "cancan.data_changed"
+action_timeout_secs = 120
+
+# --- cancan dspy: phrase optimizer (2026-11-18, DSPy install).
+# Event-driven, no timers: fires when the trace store grows (an agent
+# pulls list_refire_requests and appends new rows to traces.jsonl);
+# the optimizer regenerates + rubric-scores candidates for all 16 slots.
+# Debounce 300s coalesces burst pulls. The optimizer writes only into
+# ~/workspace/cancan-broads/dspy/runs/ + *-latest files (not the watched
+# traces.jsonl), so no self-trigger loop. GAP: the trace pull itself is
+# agent-side — the board emits no event on new refire (see dspy/README.md).
+[[watch]]
+id = "cancan-dspy"
+kind = "file"
+paths = ["~/workspace/cancan-broads/dspy/traces.jsonl"]
+debounce_secs = 300
+run = "bash ~/workspace/cancan-broads/dspy/run_optimization.sh"
+emit_kind = "cancan.dspy_optimized"
+action_timeout_secs = 1800
+
+# --- ember guard (2026-11-20, little-people).
+# DISABLED 2026-11-20 v1 teardown (Zack's FAIL verdict): EMBER daemon
+# torn down with the v1 quintet. Block preserved, not deleted.
+# Interval-change watch, not a cron: the guard is a no-op (exit 0) while
+# EMBER's /health answers, and only restarts + emits ember.recovered
+# when dead. Exit 2 becomes an ember.recovered event in the outbox;
+# exit 3 is a watch.error (restart failed) — both visible, neither
+# silent. Mirrors the capreg-sock supervision pattern.
+#[[watch]]
+#id = "ember-guard"
+#kind = "interval"
+#every_secs = 120
+#run = "bash ~/workspace/little-people/ember/guard.sh"
+#fire_on_exit = [2, 3]
+#emit_kind = "ember.recovered"
+#action_timeout_secs = 60
+
+# --- keeper guard (2026-11-20, little-people v2).
+# Replaces ember-guard (v1 torn down). Same shape: interval watch,
+# no-op while KEEPER's /health answers, restarts + emits
+# keeper.recovered when dead (exit 2); exit 3 is a watch.error.
+[[watch]]
+id = "keeper-guard"
+kind = "interval"
+every_secs = 120
+run = "bash ~/workspace/little-people/v2/keeper/guard.sh"
+fire_on_exit = [2, 3]
+emit_kind = "keeper.recovered"
+action_timeout_secs = 60
+
+# --- Wreck canon-compliance watches (ARMED Wave 2, 2026-11-20 ~14:00 UTC) ---
+# Binary: ~/workspace/wreck-canon-checker/canon-check (sha 53396499..., Lane 1 factory job canon-checker).
+# Canon: ~/workspace/wreck-marketing/POSITIONING-2026-11-20.md
+# Action: bin/canon-check-watch.sh — scans dir, ledger + COMPLIANCE-REPORT.md, exit 2 emits canon.check.
+# Disarm: remove these three blocks, --check, stop + start daemon (see EVENTD-WIRING.md).
+# --- wreck canon: github surface
+[[watch]]
+id = "wreck-canon-github-surface"
+kind = "file"
+recursive_paths = ["~/workspace/wreck-github-surface"]
+ignore_dirs = ["target", ".git", "__pycache__"]
+debounce_secs = 60
+run = "bash ~/workspace/wreck-canon-checker/bin/canon-check-watch.sh github-surface ~/workspace/wreck-github-surface"
+fire_on_exit = [2]
+emit_kind = "canon.check"
+action_timeout_secs = 300
+
+# --- wreck canon: one-pager
+[[watch]]
+id = "wreck-canon-one-pager"
+kind = "file"
+recursive_paths = ["~/workspace/wreck-one-pager"]
+ignore_dirs = ["target", ".git", "__pycache__"]
+debounce_secs = 60
+run = "bash ~/workspace/wreck-canon-checker/bin/canon-check-watch.sh one-pager ~/workspace/wreck-one-pager"
+fire_on_exit = [2]
+emit_kind = "canon.check"
+action_timeout_secs = 300
+
+# --- wreck canon: outreach
+[[watch]]
+id = "wreck-canon-outreach"
+kind = "file"
+recursive_paths = ["~/workspace/wreck-outreach"]
+ignore_dirs = ["target", ".git", "__pycache__"]
+debounce_secs = 60
+run = "bash ~/workspace/wreck-canon-checker/bin/canon-check-watch.sh outreach ~/workspace/wreck-outreach"
+fire_on_exit = [2]
+emit_kind = "canon.check"
+action_timeout_secs = 300
+
+# --- apploop outbox: fires when a loop run completes; wakes an agent
+# ONLY on escalated/blocked outcomes (check-outbox.sh exits 2).
+# Green / fixed / would-fix runs are silent (exit 0).
+[[watch]]
+id = "apploop-outbox"
+kind = "file"
+paths = ["~/workspace/organelle/factory/jobs/apploop/outbox/runs.jsonl"]
+debounce_secs = 30
+run = "bash ~/workspace/organelle/factory/jobs/apploop/check-outbox.sh"
+fire_on_exit = [2]
+emit_kind = "apploop.escalated"
+action_timeout_secs = 60
+
+# --- apploop factory receipts: fires when the apploop factory job's
+# receipts change (job re-run / unit reset). Informational audit leg.
+[[watch]]
+id = "apploop-receipts"
+kind = "file"
+recursive_paths = ["~/workspace/organelle/factory/jobs/apploop/receipts"]
+ignore_dirs = ["target"]
+debounce_secs = 30
+run = "ls ~/workspace/organelle/factory/jobs/apploop/receipts/units/ | tail -5"
+emit_kind = "apploop.receipt"
+action_timeout_secs = 60
+
+# --- dev-loop observe: legallibrary (2026-11-21, dev-loop wiring).
+# Fires on any change under engine/bin/corpus; the observe runner re-runs
+# the dogfood harness. Exit 2 (dogfood failed) emits devloop.observe-fail;
+# exit 0 is silent. The runner writes only into dev-loop/observe.log (not
+# a watched path), so no self-trigger loop.
+[[watch]]
+id = "devloop-legallibrary-observe"
+kind = "file"
+recursive_paths = ["~/workspace/legallibrary-organelle/engine", "~/workspace/legallibrary-organelle/bin", "~/workspace/legallibrary-organelle/corpus"]
+ignore_dirs = ["target"]
+debounce_secs = 300
+run = "bash ~/workspace/legallibrary-organelle/dev-loop/observe.sh"
+fire_on_exit = [2]
+emit_kind = "devloop.observe-fail"
+action_timeout_secs = 600
+
+# --- dev-loop observe: Noter (2026-11-21, dev-loop wiring).
+# Fires on any change under the crates; the observe runner re-runs the
+# full workspace suite (~2.5 min). Same exit-2 contract as above.
+[[watch]]
+id = "devloop-noter-observe"
+kind = "file"
+recursive_paths = ["~/workspace/noter/crates"]
+ignore_dirs = ["target"]
+debounce_secs = 300
+run = "bash ~/workspace/noter/dev-loop/observe.sh"
+fire_on_exit = [2]
+emit_kind = "devloop.observe-fail"
+action_timeout_secs = 900
+
+# --- dev-loop receipts: legallibrary (2026-11-21, dev-loop wiring).
+# Informational audit leg: fires when a stage receipt lands. The
+# stage-transition runner (agent-side) is woken by the hook layer on
+# devloop.receipt events; this watch only emits.
+[[watch]]
+id = "devloop-legallibrary-receipts"
+kind = "file"
+recursive_paths = ["~/workspace/legallibrary-organelle/dev-loop/receipts"]
+debounce_secs = 30
+run = "ls ~/workspace/legallibrary-organelle/dev-loop/receipts/ | tail -5"
+emit_kind = "devloop.receipt"
+action_timeout_secs = 60
+
+# --- dev-loop receipts: Noter (2026-11-21, dev-loop wiring).
+[[watch]]
+id = "devloop-noter-receipts"
+kind = "file"
+recursive_paths = ["~/workspace/noter/dev-loop/receipts"]
+debounce_secs = 30
+run = "ls ~/workspace/noter/dev-loop/receipts/ | tail -5"
+emit_kind = "devloop.receipt"
+action_timeout_secs = 60
