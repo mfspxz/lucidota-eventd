@@ -1025,7 +1025,20 @@ impl Ctx {
                 .await
             {
                 Ok(mut f) => match f.write_all(format!("{}\n", line).as_bytes()).await {
-                    Ok(()) => persisted = true,
+                    // M02 CAPTURE PATCH (temporal closure mission 02;
+                    // promoted to production 2026-12-04 by the eventd
+                    // promotion-reconciliation lane): an event the stdio
+                    // protocol acks as Persisted must survive an OS crash
+                    // / power loss, not only a process kill. write_all
+                    // alone leaves the line in the page cache; sync_data
+                    // before ack is the durability boundary the ack
+                    // claims. A sync failure is a failed emit (Failed
+                    // outcome, dedup claim released), never a silent
+                    // success.
+                    Ok(()) => match f.sync_data().await {
+                        Ok(()) => persisted = true,
+                        Err(e) => warn!("outbox sync_data failed: {}", e),
+                    },
                     Err(e) => warn!("outbox write failed: {}", e),
                 },
                 Err(e) => warn!("outbox append failed: {}", e),
