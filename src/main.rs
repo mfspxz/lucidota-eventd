@@ -102,6 +102,40 @@ struct Config {
     // never destroys persisted events to make room.
     #[serde(default = "default_bp_max_outbox_bytes")]
     bp_max_outbox_bytes: u64,
+    // Consumer-acknowledged archival (Lane 1 final gates, 2026-12-04):
+    // when the outbox reaches archive_threshold_pct of the OD-3 cap,
+    // emit attempts to archive the fully-consumed prefix (see
+    // mod archive). archive_dir empty = <state_dir>/archive.
+    #[serde(default = "default_archive_threshold_pct")]
+    archive_threshold_pct: u8,
+    #[serde(default)]
+    archive_dir: String,
+    #[serde(default)]
+    consumer: Vec<ConsumerCfg>,
+}
+
+/// One registered outbox consumer and the offset file that proves how
+/// much of the outbox it has consumed. unit "lines" = the file holds a
+/// line count (the hook consumers); unit "bytes" = a byte offset into
+/// the outbox (the ke003 FalkorDB ingester). Archival may only remove
+/// the prefix EVERY registered consumer has passed, and it translates
+/// every offset file by the archived counts in the same operation —
+/// the line-offset consumers compare `wc -l` against their stored
+/// offset, so an untranslated removal would corrupt their position.
+#[derive(Debug, Clone, Deserialize)]
+struct ConsumerCfg {
+    name: String,
+    offset_file: String,
+    #[serde(default = "default_consumer_unit")]
+    unit: String,
+}
+
+fn default_consumer_unit() -> String {
+    "lines".into()
+}
+
+fn default_archive_threshold_pct() -> u8 {
+    75
 }
 
 fn default_bp_max_outbox_bytes() -> u64 {
@@ -242,6 +276,13 @@ struct Event {
     exit: i32,
     #[serde(skip_serializing_if = "String::is_empty")]
     output: String,
+    /// Stable source identity for dedup (Lane 1, 2026-12-04): set by the
+    /// producing watch/call site from the source's own identity space —
+    /// ledger byte offset, per-watch monotonic sequence, or a caller's
+    /// idempotency key. Empty = no stable identity; such events are
+    /// never deduplicated (each emission is a distinct event).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    source_key: String,
 }
 
 impl Event {
@@ -259,7 +300,13 @@ impl Event {
             kind: kind.into(),
             exit,
             output: output.into(),
+            source_key: String::new(),
         }
+    }
+
+    fn with_source_key(mut self, key: impl Into<String>) -> Self {
+        self.source_key = key.into();
+        self
     }
 }
 
@@ -521,12 +568,15 @@ struct Ctx {
     /// existing outbox at startup (digests inside the window only), so
     /// dedup survives restarts. Shared (Arc) across config reloads.
     seen: std::sync::Arc<Mutex<std::collections::HashMap<String, i64>>>,
+    /// Per-watch monotonic sequence counters (see next_seq). Shared
+    /// (Arc) across config reloads, like `seen`.
+    seqs: std::sync::Arc<Mutex<std::collections::HashMap<String, u64>>>,
 }
 
-/// Stable content identity for an event: sha256 over the fields that make
-/// two deliveries "the same event" (watch, kind, exit, output). The random
-/// `id` and the `ts` are deliberately excluded — Lane 2 proved duplicates
-/// are delivered with fresh random ids, so identity must not use them.
+/// LEGACY content identity (pre-Lane-1): sha256 over (watch, kind, exit,
+/// output). Retained ONLY as the seeding fallback for outbox lines written
+/// before source_key existed. It is no longer the dedup key for new
+/// events: identical payloads can be distinct legitimate events.
 fn event_digest(watch_id: &str, kind: &str, exit: i32, output: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -562,24 +612,89 @@ fn seed_seen_from_outbox(outbox: &Path, window_secs: u64) -> std::collections::H
         if now_ms - ts_ms > window_ms {
             continue;
         }
-        let d = event_digest(
-            v.get("watch_id").and_then(|x| x.as_str()).unwrap_or(""),
-            v.get("kind").and_then(|x| x.as_str()).unwrap_or(""),
-            v.get("exit").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
-            v.get("output").and_then(|x| x.as_str()).unwrap_or(""),
-        );
+        let watch_id = v.get("watch_id").and_then(|x| x.as_str()).unwrap_or("");
+        let d = match v.get("source_key").and_then(|x| x.as_str()) {
+            Some(k) if !k.is_empty() => dedup_key(watch_id, k),
+            _ => format!(
+                "content:{}",
+                event_digest(
+                    watch_id,
+                    v.get("kind").and_then(|x| x.as_str()).unwrap_or(""),
+                    v.get("exit").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+                    v.get("output").and_then(|x| x.as_str()).unwrap_or(""),
+                )
+            ),
+        };
         map.insert(d, ts_ms);
     }
     map
 }
 
+/// The dedup key for a new event: stable source identity, never content.
+/// Two emissions are the same event iff they carry the same
+/// (watch_id, source_key). An event with no source_key has no dedup key
+/// and is always persisted — identical payloads that are distinct events
+/// must both be delivered (operator correction, 2026-12-04).
+fn dedup_key(watch_id: &str, source_key: &str) -> String {
+    format!("id:{}:{}", watch_id, source_key)
+}
+
 impl Ctx {
+    /// Per-watch monotonic sequence, persisted at
+    /// state_dir/seq_<watch>.txt so a restart never reuses a number.
+    /// This is the stable identity space for file/interval watches,
+    /// whose sources have no offset of their own.
+    async fn next_seq(&self, watch_id: &str) -> u64 {
+        let safe: String = watch_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let path = self.state_dir.join(format!("seq_{}.txt", safe));
+        let mut map = self.seqs.lock().await;
+        let cur = match map.get(watch_id) {
+            Some(&v) => v,
+            None => tokio::fs::read_to_string(&path)
+                .await
+                .ok()
+                .and_then(|t| t.trim().parse().ok())
+                .unwrap_or(0),
+        };
+        let next = cur + 1;
+        map.insert(watch_id.to_string(), next);
+        let _ = tokio::fs::write(&path, next.to_string()).await;
+        next
+    }
+
+    /// Attempt consumer-acknowledged archival of the outbox's consumed
+    /// prefix (Lane 1). Holds outbox_lock so no append can race the
+    /// rewrite; archival is rare (threshold-triggered) and the blocking
+    /// file work is bounded by the outbox size. Returns the outcome for
+    /// logging/acks; never panics, never sheds unconsumed events.
+    async fn try_archive(&self) -> archive::ArchiveOutcome {
+        let archive_dir = if self.cfg.archive_dir.trim().is_empty() {
+            self.state_dir.join("archive")
+        } else {
+            expand(&self.cfg.archive_dir)
+        };
+        let ack_dir = self.state_dir.join("consumers");
+        let consumers: Vec<(String, PathBuf, String)> = self
+            .cfg
+            .consumer
+            .iter()
+            .map(|c| (c.name.clone(), expand(&c.offset_file), c.unit.clone()))
+            .collect();
+        let _l = self.outbox_lock.lock().await;
+        archive::try_archive(&self.outbox, &archive_dir, &consumers, &ack_dir)
+    }
+
     /// Append the event to the outbox, behind two Wave 1A gates:
     ///
-    /// 1. DEDUP (operator correction, 2026-12-04): if the event's content
-    ///    digest was seen within `dedup_window_secs`, this is a duplicate
-    ///    delivery (Lane 2: duplicates arrived with fresh random ids, so
-    ///    identity is content, not id) — it is NOT appended again.
+    /// 1. DEDUP (Lane 1 identity correction, 2026-12-04): if the event's
+    ///    stable source identity (watch_id + source_key) was seen within
+    ///    `dedup_window_secs`, this is a duplicate delivery of the SAME
+    ///    event — it is NOT appended again. Content is never identity:
+    ///    identical payloads with distinct source identities (or none)
+    ///    are distinct legitimate events and are always appended.
     /// 2. BACKPRESSURE (fabric-graph decision type, Lane C insertion
     ///    point): admission is consulted against the current in-flight
     ///    action count — the only queue depth eventd itself owns. eventd
@@ -602,15 +717,24 @@ impl Ctx {
             exit = ev.exit,
         );
         let _g = span.enter();
-        // --- dedup gate
-        let digest = event_digest(&ev.watch_id, &ev.kind, ev.exit, &ev.output);
+        // --- dedup gate (Lane 1, 2026-12-04: stable event identity,
+        // NOT content). Only events carrying a source_key participate:
+        // a re-presentation of the same source identity inside the
+        // window is a duplicate delivery. Events without a source_key
+        // are distinct by definition and are never suppressed, however
+        // identical their payloads are.
+        let digest = if ev.source_key.is_empty() {
+            None
+        } else {
+            Some(dedup_key(&ev.watch_id, &ev.source_key))
+        };
         let now_ms = jiff::Timestamp::now().as_millisecond();
         let window_ms = (self.cfg.dedup_window_secs as i64).saturating_mul(1000);
-        {
+        if let Some(digest) = &digest {
             let mut seen = self.seen.lock().await;
-            if let Some(&last) = seen.get(&digest) {
+            if let Some(&last) = seen.get(digest) {
                 if now_ms - last < window_ms {
-                    debug!(digest = %digest, "duplicate event suppressed (dedup window)");
+                    debug!(digest = %digest, "duplicate event suppressed (same source identity, dedup window)");
                     return EmitOutcome::Duplicate;
                 }
             }
@@ -620,6 +744,7 @@ impl Ctx {
                 seen.retain(|_, &mut last| now_ms - last < window_ms);
             }
         }
+        let digest = digest.unwrap_or_default();
         // --- backpressure gate
         let depth = self
             .in_flight
@@ -633,8 +758,38 @@ impl Ctx {
                 "backpressure: emit refused at in-flight capacity (surfaced, not dropped)"
             );
             // a refused event was not delivered: release its dedup claim
-            self.seen.lock().await.remove(&digest);
+            if !digest.is_empty() {
+                self.seen.lock().await.remove(&digest);
+            }
             return EmitOutcome::BackpressureRejected;
+        }
+        // --- consumer-acknowledged archival (Lane 1): at the archive
+        // threshold, first try to free the fully-consumed prefix. The
+        // OD-3 cap below is then reached only when nothing consumed is
+        // archivable — the cap can no longer halt production while
+        // consumed history is still sitting in the live outbox.
+        let threshold = self
+            .cfg
+            .bp_max_outbox_bytes
+            .saturating_mul(self.cfg.archive_threshold_pct.min(100) as u64)
+            / 100;
+        let size_now = tokio::fs::metadata(&self.outbox)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if size_now >= threshold && threshold > 0 {
+            match self.try_archive().await {
+                archive::ArchiveOutcome::Archived(rep) => info!(
+                    archived_lines = rep.lines,
+                    archived_bytes = rep.bytes,
+                    segment = %rep.segment.display(),
+                    "outbox archival: consumed prefix archived"
+                ),
+                archive::ArchiveOutcome::Blocked(why) => debug!(
+                    reason = %why,
+                    "outbox archival not possible at this emit"
+                ),
+            }
         }
         // --- OD-3 persistent backlog gate: one stat per emit. Appends
         // are serialized by outbox_lock below, but the stat happens
@@ -652,7 +807,9 @@ impl Ctx {
                 kind = %ev.kind,
                 "OD-3 backlog cap reached: emit refused (surfaced, not dropped; backlog never truncated)"
             );
-            self.seen.lock().await.remove(&digest);
+            if !digest.is_empty() {
+                self.seen.lock().await.remove(&digest);
+            }
             return EmitOutcome::BacklogFull;
         }
         let line = serde_json::to_string(&ev).unwrap_or_default();
@@ -673,7 +830,9 @@ impl Ctx {
             }
         }
         if !persisted {
-            self.seen.lock().await.remove(&digest);
+            if !digest.is_empty() {
+                self.seen.lock().await.remove(&digest);
+            }
             return EmitOutcome::Failed;
         }
         // stdout mirror for a supervising parent (protocol surface — stays
@@ -691,6 +850,326 @@ impl Ctx {
             tokio::spawn(async move { wh.post_event(&line).await });
         }
         EmitOutcome::Persisted
+    }
+}
+
+// ---------------------------------------------------------------- archival
+
+/// Consumer-acknowledged outbox archival (Lane 1 final gates, 2026-12-04).
+///
+/// The OD-3 byte cap (Wave 1A) bounds the outbox but, alone, would
+/// eventually halt production: nothing ever leaves the file. This module
+/// removes ONLY the prefix every registered consumer has provably
+/// consumed, and only after that prefix is durable elsewhere:
+///
+///   1. read every registered consumer offset (config [[consumer]] plus
+///      dynamic ack files at <state_dir>/consumers/<name>.offset, lines);
+///      any missing/unparseable offset, or no consumers at all, BLOCKS
+///      archival (fail closed — an unproven consumer is an unconsumed
+///      event waiting to be lost);
+///   2. archivable lines = min over consumers of consumed complete lines
+///      (byte-offset consumers are converted through line boundaries);
+///   3. write the raw prefix to <archive_dir>/, gzip it (OS gzip), hash
+///      raw + gz (sha256), append a lucidota-receipt/1 record to
+///      <archive_dir>/manifest.jsonl and a best-effort entry to
+///      ~/ledger via ledger.py (suppressed only by the
+///      EVENTD_ARCHIVE_NO_LEDGER test env; the manifest is the record of
+///      whether the ledger append happened);
+///   4. only then rewrite the outbox without the prefix (tmp + rename)
+///      and translate every consumer offset by the archived counts —
+///      the line-offset hook consumers compare `wc -l` to their stored
+///      offset, so translation is part of the same operation, not an
+///      afterthought.
+///
+/// Unconsumed events are never archived, truncated, or shed. If any
+/// step before the rewrite fails, the outbox is left untouched.
+mod archive {
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+
+    #[derive(Debug)]
+    pub enum ArchiveOutcome {
+        Archived(ArchiveReport),
+        Blocked(String),
+    }
+
+    #[derive(Debug)]
+    pub struct ArchiveReport {
+        pub lines: u64,
+        pub bytes: u64,
+        pub segment: PathBuf,
+        pub raw_sha256: String,
+        pub gz_sha256: String,
+    }
+
+    fn sha256_hex(b: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(b);
+        format!("{:x}", h.finalize())
+    }
+
+    /// (name, offset_file, unit) for config consumers plus every ack
+    /// file in ack_dir (unit lines, name = file stem).
+    fn all_consumers(
+        cfg_consumers: &[(String, PathBuf, String)],
+        ack_dir: &Path,
+    ) -> Vec<(String, PathBuf, String)> {
+        let mut v: Vec<(String, PathBuf, String)> = cfg_consumers.to_vec();
+        if let Ok(rd) = std::fs::read_dir(ack_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().map(|x| x == "offset").unwrap_or(false) {
+                    let name = p
+                        .file_stem()
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if !name.is_empty() && !v.iter().any(|(n, _, _)| *n == name) {
+                        v.push((name, p, "lines".to_string()));
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    fn read_offset(p: &Path) -> Option<u64> {
+        std::fs::read_to_string(p).ok()?.trim().parse().ok()
+    }
+
+    /// Lines fully consumed by one consumer. For byte consumers: the
+    /// count of complete lines whose cumulative end offset is <= the
+    /// consumer's byte offset.
+    fn consumed_lines(unit: &str, offset: u64, line_lens: &[u64]) -> u64 {
+        if unit == "bytes" {
+            let mut acc = 0u64;
+            let mut n = 0u64;
+            for &l in line_lens {
+                acc += l;
+                if acc <= offset {
+                    n += 1;
+                } else {
+                    break;
+                }
+            }
+            n
+        } else {
+            offset.min(line_lens.len() as u64)
+        }
+    }
+
+    pub fn try_archive(
+        outbox: &Path,
+        archive_dir: &Path,
+        cfg_consumers: &[(String, PathBuf, String)],
+        ack_dir: &Path,
+    ) -> ArchiveOutcome {
+        let consumers = all_consumers(cfg_consumers, ack_dir);
+        if consumers.is_empty() {
+            return ArchiveOutcome::Blocked(
+                "no registered consumers: consumption is unproven, archival refused".into(),
+            );
+        }
+        let data = match std::fs::read(outbox) {
+            Ok(d) => d,
+            Err(e) => return ArchiveOutcome::Blocked(format!("outbox unreadable: {}", e)),
+        };
+        // complete lines only; a torn tail (if any) is never archived
+        let mut line_lens: Vec<u64> = Vec::new();
+        let mut pos = 0usize;
+        while pos < data.len() {
+            match data[pos..].iter().position(|&b| b == b'\n') {
+                Some(i) => {
+                    line_lens.push((i + 1) as u64);
+                    pos += i + 1;
+                }
+                None => break,
+            }
+        }
+        if line_lens.is_empty() {
+            return ArchiveOutcome::Blocked("outbox has no complete lines".into());
+        }
+        // --- the acknowledgment gate: min consumed across ALL consumers
+        let mut snapshot: Vec<(String, u64, u64)> = Vec::new(); // name, raw offset, consumed lines
+        let mut archivable = u64::MAX;
+        for (name, file, unit) in &consumers {
+            let off = match read_offset(file) {
+                Some(v) => v,
+                None => {
+                    return ArchiveOutcome::Blocked(format!(
+                        "consumer {} offset file {} missing/unparseable: consumption unproven",
+                        name,
+                        file.display()
+                    ))
+                }
+            };
+            let cl = consumed_lines(unit, off, &line_lens);
+            snapshot.push((name.clone(), off, cl));
+            archivable = archivable.min(cl);
+        }
+        if archivable == 0 {
+            return ArchiveOutcome::Blocked(
+                "no fully-consumed prefix: at least one consumer is at offset 0".into(),
+            );
+        }
+        let prefix_bytes: usize = line_lens[..archivable as usize]
+            .iter()
+            .map(|&l| l as usize)
+            .sum();
+        let prefix = &data[..prefix_bytes];
+        let rest = &data[prefix_bytes..];
+        // cumulative base (lines archived before this segment)
+        if let Err(e) = std::fs::create_dir_all(archive_dir) {
+            return ArchiveOutcome::Blocked(format!("archive dir unusable: {}", e));
+        }
+        let base_path = archive_dir.join("base.json");
+        let base_json: Option<serde_json::Value> = std::fs::read_to_string(&base_path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok());
+        let base_lines: u64 = base_json
+            .as_ref()
+            .and_then(|v| v.get("archived_lines").and_then(|x| x.as_u64()))
+            .unwrap_or(0);
+        let base_bytes: u64 = base_json
+            .as_ref()
+            .and_then(|v| v.get("archived_bytes_total").and_then(|x| x.as_u64()))
+            .unwrap_or(0);
+        let first = base_lines + 1;
+        let last = base_lines + archivable;
+        let seg_stem = format!("events-{:08}-{:08}", first, last);
+        let raw_path = archive_dir.join(format!("{}.jsonl", seg_stem));
+        let gz_path = archive_dir.join(format!("{}.jsonl.gz", seg_stem));
+        let raw_sha = sha256_hex(prefix);
+        // idempotence: an identical segment already archived (e.g. a
+        // previous run died after writing the segment but before the
+        // rewrite) is not written twice; the rewrite below still runs.
+        if !gz_path.exists() {
+            if let Err(e) = std::fs::write(&raw_path, prefix) {
+                return ArchiveOutcome::Blocked(format!("segment write failed: {}", e));
+            }
+            let gz = std::process::Command::new("gzip")
+                .arg("-f")
+                .arg(&raw_path)
+                .output();
+            match gz {
+                Ok(o) if o.status.success() && gz_path.exists() => {}
+                Ok(o) => {
+                    return ArchiveOutcome::Blocked(format!(
+                        "gzip failed: {}",
+                        String::from_utf8_lossy(&o.stderr)
+                    ))
+                }
+                Err(e) => return ArchiveOutcome::Blocked(format!("gzip spawn failed: {}", e)),
+            }
+        }
+        let gz_bytes = match std::fs::read(&gz_path) {
+            Ok(b) => b,
+            Err(e) => return ArchiveOutcome::Blocked(format!("segment gz unreadable: {}", e)),
+        };
+        let gz_sha = sha256_hex(&gz_bytes);
+        // --- ledger (best-effort; manifest records the outcome)
+        let mut ledger_ok = false;
+        if std::env::var("EVENTD_ARCHIVE_NO_LEDGER").is_err() {
+            let entry = serde_json::json!({
+                "schema": "lucidota-receipt/1",
+                "kind": "eventd.outbox_archive",
+                "actor": "eventd",
+                "chat": "lane1-eventd-final-gates",
+                "segment": gz_path.display().to_string(),
+                "archived_lines": archivable,
+                "archived_bytes": prefix_bytes,
+                "raw_sha256": raw_sha,
+                "gz_sha256": gz_sha,
+                "verdict": "PROVEN",
+            });
+            if let Some(home) = std::env::var_os("HOME") {
+                let ledger_py = PathBuf::from(home).join("ledger/ledger.py");
+                ledger_ok = std::process::Command::new("python3")
+                    .arg(&ledger_py)
+                    .arg("append")
+                    .arg(entry.to_string())
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false);
+            }
+        }
+        // --- manifest (the durable archive record)
+        let manifest = serde_json::json!({
+            "schema": "lucidota-receipt/1",
+            "kind": "eventd.outbox_archive",
+            "ts": super::now_iso(),
+            "segment": gz_path.display().to_string(),
+            "first_line": first,
+            "last_line": last,
+            "archived_lines": archivable,
+            "archived_bytes": prefix_bytes,
+            "raw_sha256": raw_sha,
+            "gz_sha256": gz_sha,
+            "ledger_append_ok": ledger_ok,
+            "consumers": snapshot.iter().map(|(n, off, cl)| serde_json::json!({
+                "name": n, "offset_at_archive": off, "consumed_lines": cl
+            })).collect::<Vec<_>>(),
+        });
+        let manifest_path = archive_dir.join("manifest.jsonl");
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest_path)
+        {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(format!("{}\n", manifest).as_bytes()) {
+                    return ArchiveOutcome::Blocked(format!(
+                        "manifest append failed (outbox untouched): {}",
+                        e
+                    ));
+                }
+            }
+            Err(e) => {
+                return ArchiveOutcome::Blocked(format!(
+                    "manifest open failed (outbox untouched): {}",
+                    e
+                ))
+            }
+        }
+        // --- only now: rewrite the outbox without the archived prefix
+        let tmp_path = outbox.with_extension("jsonl.archive-tmp");
+        if let Err(e) = std::fs::write(&tmp_path, rest) {
+            return ArchiveOutcome::Blocked(format!("outbox rewrite write failed: {}", e));
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, outbox) {
+            return ArchiveOutcome::Blocked(format!("outbox rewrite rename failed: {}", e));
+        }
+        // --- translate every consumer offset by the archived counts
+        for (name, file, unit) in &consumers {
+            if let Some(off) = read_offset(file) {
+                let new = if unit == "bytes" {
+                    off.saturating_sub(prefix_bytes as u64)
+                } else {
+                    off.saturating_sub(archivable)
+                };
+                let _ = std::fs::write(file, format!("{}\n", new));
+                let _ = name;
+            }
+        }
+        // --- advance the cumulative base
+        let _ = std::fs::write(
+            &base_path,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "archived_lines": last,
+                    "archived_bytes_total": base_bytes + (prefix_bytes as u64),
+                })
+            ),
+        );
+        ArchiveOutcome::Archived(ArchiveReport {
+            lines: archivable,
+            bytes: prefix_bytes as u64,
+            segment: gz_path,
+            raw_sha256: raw_sha,
+            gz_sha256: gz_sha,
+        })
     }
 }
 
@@ -798,13 +1277,17 @@ async fn file_watch_task(ctx: Arc<Ctx>, w: Watch) {
     ) {
         Ok(w) => w,
         Err(e) => {
-            ctx.emit(Event::new(
-                new_event_id(),
-                w.id.clone(),
-                "watch.error",
-                -1,
-                format!("file watcher init failed: {}", e),
-            ))
+            let seq = ctx.next_seq(&w.id).await;
+            ctx.emit(
+                Event::new(
+                    new_event_id(),
+                    w.id.clone(),
+                    "watch.error",
+                    -1,
+                    format!("file watcher init failed: {}", e),
+                )
+                .with_source_key(format!("seq:{}", seq)),
+            )
             .await;
             return;
         }
@@ -848,7 +1331,12 @@ async fn file_watch_task(ctx: Arc<Ctx>, w: Watch) {
                 let _g = span.enter();
                 let event_id = new_event_id();
                 let (code, out) = run_action_counted(&ctx, &w, &[("EVENT_ID", event_id.as_str())]).await;
-                ctx.emit(Event::new(event_id, w.id.clone(), w.emit_kind.clone(), code, out)).await;
+                let seq = ctx.next_seq(&w.id).await;
+                ctx.emit(
+                    Event::new(event_id, w.id.clone(), w.emit_kind.clone(), code, out)
+                        .with_source_key(format!("seq:{}", seq)),
+                )
+                .await;
             }
         }
     }
@@ -890,6 +1378,12 @@ async fn ledger_task(ctx: Arc<Ctx>, w: Watch) {
                 lines.pop().unwrap_or("").to_string()
             };
             let consumed = (len as usize) - partial.len();
+            // Stable source identity for ledger events: the byte offset
+            // of the line in the tailed file. A restart that re-reads
+            // the same line re-presents the SAME identity (deduped);
+            // a different line is a different event even if its text
+            // is byte-identical to an earlier one.
+            let mut line_off = off;
             for line in lines {
                 if line.is_empty() {
                     continue;
@@ -903,14 +1397,18 @@ async fn ledger_task(ctx: Arc<Ctx>, w: Watch) {
                 let (code, out) =
                     run_action_counted(&ctx, &w, &[("EVENT_LINE", line), ("EVENT_ID", event_id.as_str())])
                         .await;
-                ctx.emit(Event::new(
-                    event_id,
-                    w.id.clone(),
-                    w.emit_kind.clone(),
-                    code,
-                    format!("{}\n{}", head_str(line, 500), out),
-                ))
+                ctx.emit(
+                    Event::new(
+                        event_id,
+                        w.id.clone(),
+                        w.emit_kind.clone(),
+                        code,
+                        format!("{}\n{}", head_str(line, 500), out),
+                    )
+                    .with_source_key(format!("ledger:{}:{}", w.path, line_off)),
+                )
                 .await;
+                line_off += (line.len() + 1) as u64;
             }
             off = consumed as u64;
             let _ = tokio::fs::write(&off_file, off.to_string()).await;
@@ -971,17 +1469,21 @@ async fn interval_task(ctx: Arc<Ctx>, w: Watch) {
             fire = true;
         }
         if fire {
-            ctx.emit(Event::new(
-                event_id,
-                w.id.clone(),
-                if code != 0 && !w.fire_on_exit.contains(&code) {
-                    "watch.error".into()
-                } else {
-                    w.emit_kind.clone()
-                },
-                code,
-                out,
-            ))
+            let seq = ctx.next_seq(&w.id).await;
+            ctx.emit(
+                Event::new(
+                    event_id,
+                    w.id.clone(),
+                    if code != 0 && !w.fire_on_exit.contains(&code) {
+                        "watch.error".into()
+                    } else {
+                        w.emit_kind.clone()
+                    },
+                    code,
+                    out,
+                )
+                .with_source_key(format!("seq:{}", seq)),
+            )
             .await;
         }
     }
@@ -1000,13 +1502,17 @@ async fn spawn_watches(ctx: Arc<Ctx>) -> Vec<tokio::task::JoinHandle<()>> {
                 "interval" => interval_task(c, w).await,
                 other => {
                     warn!(watch_id = %w.id, kind = %other, "unknown watch kind");
-                    c.emit(Event::new(
-                        new_event_id(),
-                        w.id.clone(),
-                        "watch.error",
-                        -1,
-                        format!("unknown watch kind: {}", other),
-                    ))
+                    let seq = c.next_seq(&w.id).await;
+                    c.emit(
+                        Event::new(
+                            new_event_id(),
+                            w.id.clone(),
+                            "watch.error",
+                            -1,
+                            format!("unknown watch kind: {}", other),
+                        )
+                        .with_source_key(format!("seq:{}", seq)),
+                    )
                     .await;
                 }
             }
@@ -1079,6 +1585,17 @@ struct Cmd {
     kind: String,
     #[serde(default)]
     detail: String,
+    /// Caller-supplied idempotency key for emit (Lane 1): when present,
+    /// it is the event's stable source identity and a re-emit with the
+    /// same key inside the dedup window is a duplicate delivery.
+    #[serde(default)]
+    event_key: String,
+    /// ack cmd: consumer name.
+    #[serde(default)]
+    consumer: String,
+    /// ack cmd: lines consumed by that consumer.
+    #[serde(default)]
+    offset: Option<u64>,
 }
 
 async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Sender<bool>) {
@@ -1118,19 +1635,21 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
                 );
             }
             "emit" => {
-                let outcome = ctx
-                    .emit(Event::new(
-                        new_event_id(),
-                        "stdio",
-                        if cmd.kind.is_empty() {
-                            "manual.emit".into()
-                        } else {
-                            cmd.kind
-                        },
-                        0,
-                        cmd.detail,
-                    ))
-                    .await;
+                let mut ev = Event::new(
+                    new_event_id(),
+                    "stdio",
+                    if cmd.kind.is_empty() {
+                        "manual.emit".into()
+                    } else {
+                        cmd.kind
+                    },
+                    0,
+                    cmd.detail,
+                );
+                if !cmd.event_key.is_empty() {
+                    ev = ev.with_source_key(format!("key:{}", cmd.event_key));
+                }
+                let outcome = ctx.emit(ev).await;
                 match outcome {
                     EmitOutcome::Persisted => {
                         println!("{}", serde_json::json!({"ok": true}));
@@ -1138,7 +1657,7 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
                     EmitOutcome::Duplicate => {
                         println!(
                             "{}",
-                            serde_json::json!({"ok": true, "deduped": true, "note": "identical content already in outbox within dedup window; not appended again"})
+                            serde_json::json!({"ok": true, "deduped": true, "note": "same stable source identity already in outbox within dedup window; duplicate delivery not appended again"})
                         );
                     }
                     EmitOutcome::BackpressureRejected => {
@@ -1159,6 +1678,50 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
                             serde_json::json!({"ok": false, "error": "outbox append failed; event not persisted"})
                         );
                     }
+                }
+            }
+            "ack" => {
+                // Consumer acknowledgment (Lane 1): records how many
+                // outbox lines this consumer has consumed, as an ack
+                // file archival can read. The consumer name is a file
+                // stem — path separators are refused.
+                let name_ok = !cmd.consumer.is_empty()
+                    && cmd
+                        .consumer
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                match (name_ok, cmd.offset) {
+                    (true, Some(off)) => {
+                        let dir = ctx.state_dir.join("consumers");
+                        let _ = tokio::fs::create_dir_all(&dir).await;
+                        let path = dir.join(format!("{}.offset", cmd.consumer));
+                        match tokio::fs::write(&path, format!("{}\n", off)).await {
+                            Ok(()) => println!(
+                                "{}",
+                                serde_json::json!({"ok": true, "consumer": cmd.consumer, "offset": off})
+                            ),
+                            Err(e) => println!(
+                                "{}",
+                                serde_json::json!({"ok": false, "error": format!("ack write failed: {}", e)})
+                            ),
+                        }
+                    }
+                    _ => println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "error": "ack requires consumer ([A-Za-z0-9_-]+) and offset (lines consumed)"})
+                    ),
+                }
+            }
+            "archive" => {
+                match ctx.try_archive().await {
+                    archive::ArchiveOutcome::Archived(rep) => println!(
+                        "{}",
+                        serde_json::json!({"ok": true, "archived_lines": rep.lines, "archived_bytes": rep.bytes, "segment": rep.segment.display().to_string(), "raw_sha256": rep.raw_sha256, "gz_sha256": rep.gz_sha256})
+                    ),
+                    archive::ArchiveOutcome::Blocked(why) => println!(
+                        "{}",
+                        serde_json::json!({"ok": false, "archived": false, "reason": why})
+                    ),
                 }
             }
             "reload" => {
@@ -1513,6 +2076,7 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
     // Shared across reload loops: in-flight depth and the dedup set are
     // daemon-lifetime state, not per-config state.
     let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seqs = std::sync::Arc::new(Mutex::new(std::collections::HashMap::new()));
     let seen = std::sync::Arc::new(Mutex::new(seed_seen_from_outbox(
         &expand(&cfg.outbox),
         cfg.dedup_window_secs,
@@ -1537,6 +2101,7 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
             bp,
             in_flight: in_flight.clone(),
             seen: seen.clone(),
+            seqs: seqs.clone(),
         });
         if let Some(parent) = ctx.outbox.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
@@ -1836,6 +2401,121 @@ mod tests {
         assert!(backlog_admits(99, 100));
         assert!(!backlog_admits(100, 100));
         assert!(!backlog_admits(10_000, 100));
+    }
+
+    #[test]
+    fn dedup_key_is_source_identity_not_content() {
+        // Lane 1: same source identity -> same key (true duplicate);
+        // identical content is irrelevant to the key.
+        assert_eq!(dedup_key("w1", "seq:7"), dedup_key("w1", "seq:7"));
+        assert_ne!(dedup_key("w1", "seq:7"), dedup_key("w1", "seq:8"));
+        assert_ne!(dedup_key("w1", "seq:7"), dedup_key("w2", "seq:7"));
+        assert_eq!(
+            dedup_key("stdio", "key:abc"),
+            dedup_key("stdio", "key:abc")
+        );
+    }
+
+    #[test]
+    fn archive_archives_only_the_consumed_prefix() {
+        // Lane 1 acceptance, unit level: two consumers (lines + bytes);
+        // the archivable prefix is the MINIMUM consumed across both;
+        // the unconsumed tail is never archived; offsets are translated.
+        std::env::set_var("EVENTD_ARCHIVE_NO_LEDGER", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let outbox = state.join("events.jsonl");
+        let lines: Vec<String> = (1..=10)
+            .map(|i| format!("{{\"id\":\"{}\",\"n\":{}}}", i, i))
+            .collect();
+        let body: String = lines.iter().map(|l| format!("{}\n", l)).collect();
+        std::fs::write(&outbox, &body).unwrap();
+        let total_bytes = body.len() as u64;
+        let line_len = (total_bytes / 10) as u64;
+        // lines consumer consumed 7; bytes consumer consumed 5 lines' worth
+        let off_lines = state.join("a.offset");
+        std::fs::write(&off_lines, "7\n").unwrap();
+        let off_bytes = state.join("b.offset");
+        std::fs::write(&off_bytes, format!("{}\n", line_len * 5)).unwrap();
+        let arch = state.join("archive");
+        let consumers = vec![
+            ("a".to_string(), off_lines.clone(), "lines".to_string()),
+            ("b".to_string(), off_bytes.clone(), "bytes".to_string()),
+        ];
+        let ack_dir = state.join("consumers");
+        match archive::try_archive(&outbox, &arch, &consumers, &ack_dir) {
+            archive::ArchiveOutcome::Archived(rep) => {
+                assert_eq!(rep.lines, 5, "min consumed across consumers");
+                assert_eq!(rep.bytes, line_len * 5);
+                // outbox keeps exactly the unconsumed tail (lines 6..=10)
+                let rest = std::fs::read_to_string(&outbox).unwrap();
+                let rest_lines: Vec<&str> = rest.lines().collect();
+                assert_eq!(rest_lines.len(), 5);
+                assert!(rest_lines[0].contains("\"n\":6"));
+                // segment decompresses to exactly the consumed prefix
+                let out = std::process::Command::new("gzip")
+                    .arg("-dc")
+                    .arg(&rep.segment)
+                    .output()
+                    .unwrap();
+                let seg = String::from_utf8(out.stdout).unwrap();
+                let seg_lines: Vec<&str> = seg.lines().collect();
+                assert_eq!(seg_lines.len(), 5);
+                assert!(seg_lines[4].contains("\"n\":5"));
+                use sha2::{Digest, Sha256};
+                let mut h = Sha256::new();
+                h.update(seg.as_bytes());
+                assert_eq!(format!("{:x}", h.finalize()), rep.raw_sha256);
+                // offsets translated: 7-5=2 lines, bytes fully consumed -> 0
+                assert_eq!(std::fs::read_to_string(&off_lines).unwrap().trim(), "2");
+                assert_eq!(std::fs::read_to_string(&off_bytes).unwrap().trim(), "0");
+                // manifest exists and names the segment
+                let manifest = std::fs::read_to_string(arch.join("manifest.jsonl")).unwrap();
+                assert!(manifest.contains("eventd.outbox_archive"));
+                assert!(manifest.contains(&rep.gz_sha256));
+            }
+            archive::ArchiveOutcome::Blocked(why) => panic!("archival blocked: {}", why),
+        }
+        std::env::remove_var("EVENTD_ARCHIVE_NO_LEDGER");
+    }
+
+    #[test]
+    fn archive_blocks_when_a_consumer_is_unproven() {
+        std::env::set_var("EVENTD_ARCHIVE_NO_LEDGER", "1");
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let outbox = state.join("events.jsonl");
+        std::fs::write(&outbox, "{\"a\":1}\n{\"a\":2}\n").unwrap();
+        let arch = state.join("archive");
+        let ack_dir = state.join("consumers");
+        // no consumers at all -> blocked, outbox untouched
+        match archive::try_archive(&outbox, &arch, &[], &ack_dir) {
+            archive::ArchiveOutcome::Blocked(_) => {}
+            other => panic!("expected Blocked, got {:?}", other),
+        }
+        // consumer whose offset file is missing -> blocked
+        let missing = state.join("nope.offset");
+        let consumers = vec![("x".to_string(), missing, "lines".to_string())];
+        match archive::try_archive(&outbox, &arch, &consumers, &ack_dir) {
+            archive::ArchiveOutcome::Blocked(_) => {}
+            other => panic!("expected Blocked, got {:?}", other),
+        }
+        // consumer at offset 0 -> nothing consumed -> blocked
+        let zero = state.join("z.offset");
+        std::fs::write(&zero, "0\n").unwrap();
+        let consumers = vec![("z".to_string(), zero, "lines".to_string())];
+        match archive::try_archive(&outbox, &arch, &consumers, &ack_dir) {
+            archive::ArchiveOutcome::Blocked(_) => {}
+            other => panic!("expected Blocked, got {:?}", other),
+        }
+        assert_eq!(
+            std::fs::read_to_string(&outbox).unwrap(),
+            "{\"a\":1}\n{\"a\":2}\n",
+            "outbox must be untouched when archival is blocked"
+        );
+        std::env::remove_var("EVENTD_ARCHIVE_NO_LEDGER");
     }
 
     #[test]

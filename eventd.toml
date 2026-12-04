@@ -20,6 +20,42 @@ dedup_window_secs = 300
 # outbox (256 MiB; ~14 MiB at Wave 1A start). At the cap, emit refuses
 # with a surfaced error; the backlog is never silently truncated or shed.
 bp_max_outbox_bytes = 268435456
+# Lane 1 final gates (2026-12-04): consumer-acknowledged archival. At
+# 75% of the cap, emit first archives the prefix EVERY registered
+# consumer below has provably consumed (segmented, gzipped, hashed,
+# manifest + ledger recorded), then translates every consumer offset
+# by the archived counts. Unconsumed events are never archived; if no
+# consumed prefix exists the OD-3 refusal above still applies.
+archive_threshold_pct = 75
+archive_dir = "~/workspace/eventd/state/archive"
+
+# Registered outbox consumers — the acknowledgment set for archival.
+# Line-offset hook consumers (offset file = lines consumed):
+[[consumer]]
+name = "eventd-alerts"
+offset_file = "~/hooks/state/eventd-alerts/offset"
+unit = "lines"
+
+[[consumer]]
+name = "redteam-wave-done"
+offset_file = "~/hooks/state/redteam-wave-done/offset"
+unit = "lines"
+
+[[consumer]]
+name = "friends-reply-watch"
+offset_file = "~/hooks/state/friends-reply-watch/offset"
+unit = "lines"
+
+[[consumer]]
+name = "cancan-refresh"
+offset_file = "~/hooks/state/cancan-refresh/offset"
+unit = "lines"
+
+# Byte-offset consumer: ke003-wire FalkorDB ingester (MERGE by event id).
+[[consumer]]
+name = "falkordb-ingest"
+offset_file = "~/workspace/falkordb-local/ingest_eventd.state"
+unit = "bytes"
 
 # --- lane monitor: was a 5-min cron burning ~288 worker turns/day.
 # Now: eventd runs the check as a subprocess; only exit 2 (new alert)
