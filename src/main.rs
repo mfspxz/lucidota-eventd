@@ -102,6 +102,18 @@ struct Config {
     // never destroys persisted events to make room.
     #[serde(default = "default_bp_max_outbox_bytes")]
     bp_max_outbox_bytes: u64,
+    // DLQ (Lane 7, 2026-12-04): bounded dead-letter store for events that
+    // fail delivery/handling. All keys defaulted — existing configs
+    // (and eventd.toml's signature) are unaffected.
+    #[serde(default = "default_dlq_max_bytes")]
+    dlq_max_bytes: u64,
+    #[serde(default = "default_dlq_max_entries")]
+    dlq_max_entries: usize,
+    #[serde(default = "default_dlq_max_attempts")]
+    dlq_max_attempts: u32,
+    /// Empty = <state_dir>/dlq.jsonl.
+    #[serde(default)]
+    dlq_path: String,
     // Consumer-acknowledged archival (Lane 1 final gates, 2026-12-04):
     // when the outbox reaches archive_threshold_pct of the OD-3 cap,
     // emit attempts to archive the fully-consumed prefix (see
@@ -112,6 +124,18 @@ struct Config {
     archive_dir: String,
     #[serde(default)]
     consumer: Vec<ConsumerCfg>,
+}
+
+fn default_dlq_max_bytes() -> u64 {
+    // 16 MiB: two orders below the outbox cap; the DLQ is a failure
+    // buffer, not a second outbox.
+    16_777_216
+}
+fn default_dlq_max_entries() -> usize {
+    10_000
+}
+fn default_dlq_max_attempts() -> u32 {
+    5
 }
 
 /// One registered outbox consumer and the offset file that proves how
@@ -267,6 +291,12 @@ struct Event {
     /// so action logs, the outbox line, and the webhook POST all join up.
     /// Additive field — readers that ignore unknown keys are unaffected.
     id: String,
+    /// Chain correlation id (Lane 7, 2026-12-04): minted at ingress when
+    /// absent (Ctx::emit is the choke point), propagated to actions as
+    /// EVENT_CORRELATION_ID and accepted back on stdio emit, so every hop
+    /// of a derived-event chain shares one id end-to-end. Additive field.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    correlation_id: String,
     /// RFC3339 UTC timestamp (jiff). The alert hook greps kind/exit and the
     /// watchdog uses the heartbeat file's mtime, so the format upgrade from
     /// epoch-millis is safe for all known consumers.
@@ -295,6 +325,7 @@ impl Event {
     ) -> Self {
         Self {
             id,
+            correlation_id: String::new(),
             ts: now_iso(),
             watch_id: watch_id.into(),
             kind: kind.into(),
@@ -306,6 +337,11 @@ impl Event {
 
     fn with_source_key(mut self, key: impl Into<String>) -> Self {
         self.source_key = key.into();
+        self
+    }
+
+    fn with_correlation(mut self, correlation_id: String) -> Self {
+        self.correlation_id = correlation_id;
         self
     }
 }
@@ -401,7 +437,9 @@ impl Webhook {
     /// Best-effort POST with bounded retries. Never panics, never blocks
     /// the caller: emit() spawns this. Total worst case is
     /// deadline + one in-flight request timeout.
-    async fn post_event(&self, body: &str) {
+    /// Returns true iff delivered; false means the caller dead-letters
+    /// (Lane 7: a webhook failure is a delivery failure, never a drop).
+    async fn post_event(&self, body: &str) -> bool {
         let span = info_span!("webhook.post", url = %self.url);
         let _g = span.enter();
         let backoff = ExponentialBuilder::default()
@@ -441,12 +479,21 @@ impl Webhook {
         )
         .await
         {
-            Ok(Ok(())) => debug!("webhook delivered"),
-            Ok(Err(e)) => warn!("webhook giving up: {}", e),
-            Err(_) => warn!(
-                "webhook deadline exceeded ({}s); dropping event",
-                self.deadline.as_secs()
-            ),
+            Ok(Ok(())) => {
+                debug!("webhook delivered");
+                true
+            }
+            Ok(Err(e)) => {
+                warn!("webhook giving up: {}", e);
+                false
+            }
+            Err(_) => {
+                warn!(
+                    "webhook deadline exceeded ({}s); dead-lettering event",
+                    self.deadline.as_secs()
+                );
+                false
+            }
         }
     }
 }
@@ -535,6 +582,138 @@ mod backpressure {
     }
 }
 
+/// Why an event was dead-lettered. Closed set: a new failure mode gets a
+/// new code here, never a free-text reason nobody can count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlqReason {
+    OutboxWriteFailed,
+    BackpressureRejected,
+    BacklogFull,
+    WebhookDeliveryFailed,
+}
+
+impl DlqReason {
+    fn code(&self) -> &'static str {
+        match self {
+            DlqReason::OutboxWriteFailed => "OUTBOX_WRITE_FAILED",
+            DlqReason::BackpressureRejected => "BACKPRESSURE_REJECTED",
+            DlqReason::BacklogFull => "BACKLOG_FULL",
+            DlqReason::WebhookDeliveryFailed => "WEBHOOK_DELIVERY_FAILED",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DlqEntry {
+    event: serde_json::Value,
+    reason: String,
+    /// Delivery attempts so far (the original failure counts as 1).
+    attempts: u32,
+    first_failed_ts: String,
+    last_attempt_ts: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DlqPush {
+    Stored,
+    /// At a configured bound: refused, surfaced — never truncated into.
+    Full,
+    Failed,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DlqReplayReport {
+    replayed: usize,
+    still_dead: usize,
+    exhausted: usize,
+    remaining: usize,
+}
+
+/// Bounded dead-letter store (Lane 7). Append-only JSONL beside the
+/// outbox; replay rewrites via tmp+rename under the same lock, so a
+/// kill -9 leaves either the old or the new file, never a torn mix
+/// (and startup torn-tail recovery covers the append path).
+#[derive(Clone)]
+struct Dlq {
+    path: PathBuf,
+    lock: std::sync::Arc<Mutex<()>>,
+    max_bytes: u64,
+    max_entries: usize,
+    max_attempts: u32,
+}
+
+impl Dlq {
+    fn new(path: PathBuf, max_bytes: u64, max_entries: usize, max_attempts: u32) -> Self {
+        Self {
+            path,
+            lock: std::sync::Arc::new(Mutex::new(())),
+            max_bytes,
+            max_entries,
+            max_attempts,
+        }
+    }
+
+    fn read_entries(&self) -> Vec<DlqEntry> {
+        let Ok(text) = std::fs::read_to_string(&self.path) else {
+            return Vec::new();
+        };
+        text.lines()
+            .filter_map(|l| serde_json::from_str::<DlqEntry>(l).ok())
+            .collect()
+    }
+
+    async fn status(&self) -> (usize, u64) {
+        let _l = self.lock.lock().await;
+        let bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        (self.read_entries().len(), bytes)
+    }
+
+    /// Append one entry unless a bound is reached. Bounds are checked
+    /// under the lock against the live file, so concurrent failures
+    /// cannot overshoot by more than the entries already in flight.
+    async fn push(&self, ev: &Event, reason: DlqReason) -> DlqPush {
+        let _l = self.lock.lock().await;
+        let bytes = std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0);
+        if bytes >= self.max_bytes {
+            warn!(dlq = %self.path.display(), bytes, cap = self.max_bytes, "DLQ byte cap reached: dead-letter refused (surfaced, not silent)");
+            return DlqPush::Full;
+        }
+        if self.read_entries().len() >= self.max_entries {
+            warn!(dlq = %self.path.display(), cap = self.max_entries, "DLQ entry cap reached: dead-letter refused (surfaced, not silent)");
+            return DlqPush::Full;
+        }
+        let entry = DlqEntry {
+            event: serde_json::to_value(ev).unwrap_or(serde_json::Value::Null),
+            reason: reason.code().to_string(),
+            attempts: 1,
+            first_failed_ts: ev.ts.clone(),
+            last_attempt_ts: now_iso(),
+        };
+        let line = match serde_json::to_string(&entry) {
+            Ok(l) => l,
+            Err(_) => return DlqPush::Failed,
+        };
+        use std::io::Write as _;
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+        {
+            Ok(mut f) => match f.write_all(format!("{}\n", line).as_bytes()) {
+                Ok(()) => DlqPush::Stored,
+                Err(e) => {
+                    warn!("dlq append failed: {}", e);
+                    DlqPush::Failed
+                }
+            },
+            Err(e) => {
+                warn!("dlq open failed: {}", e);
+                DlqPush::Failed
+            }
+        }
+    }
+}
+
 /// Outcome of one Ctx::emit() call. The stdio emit command acks on this,
 /// so every non-persisted outcome is surfaced to the caller by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,6 +730,9 @@ enum EmitOutcome {
     BacklogFull,
     /// Outbox append failed.
     Failed,
+    /// A gate refused the event but it was persisted to the DLQ:
+    /// not delivered, not lost — replayable after the cause is fixed.
+    DeadLettered,
 }
 
 struct Ctx {
@@ -568,6 +750,9 @@ struct Ctx {
     /// existing outbox at startup (digests inside the window only), so
     /// dedup survives restarts. Shared (Arc) across config reloads.
     seen: std::sync::Arc<Mutex<std::collections::HashMap<String, i64>>>,
+    /// Dead-letter store for failed deliveries (Lane 7). Shared (Clone =
+    /// Arc internals) across config reloads, like `seen`.
+    dlq: Dlq,
     /// Per-watch monotonic sequence counters (see next_seq). Shared
     /// (Arc) across config reloads, like `seen`.
     seqs: std::sync::Arc<Mutex<std::collections::HashMap<String, u64>>>,
@@ -709,9 +894,17 @@ impl Ctx {
     /// the stdio `emit` command acks on this, so a failed append must
     /// never surface as success (BUGHUNT-TRANSPORT 2026-11-24).
     async fn emit(&self, ev: Event) -> EmitOutcome {
+        // Correlation choke point (Lane 7): every ingress funnels through
+        // emit(), so an event that arrives without a correlation_id is
+        // minted one here — no path can produce an uncorrelated record.
+        let mut ev = ev;
+        if ev.correlation_id.is_empty() {
+            ev.correlation_id = new_event_id();
+        }
         let span = info_span!(
             "event.dispatch",
             event_id = %ev.id,
+            correlation_id = %ev.correlation_id,
             watch_id = %ev.watch_id,
             kind = %ev.kind,
             exit = ev.exit,
@@ -760,6 +953,10 @@ impl Ctx {
             // a refused event was not delivered: release its dedup claim
             if !digest.is_empty() {
                 self.seen.lock().await.remove(&digest);
+            }
+            // Lane 7: refused != dropped — dead-letter it for replay.
+            if self.dlq.push(&ev, DlqReason::BackpressureRejected).await == DlqPush::Stored {
+                return EmitOutcome::DeadLettered;
             }
             return EmitOutcome::BackpressureRejected;
         }
@@ -810,6 +1007,11 @@ impl Ctx {
             if !digest.is_empty() {
                 self.seen.lock().await.remove(&digest);
             }
+            // Lane 7: the DLQ is a separate file — a full outbox does
+            // not block dead-lettering the refused event.
+            if self.dlq.push(&ev, DlqReason::BacklogFull).await == DlqPush::Stored {
+                return EmitOutcome::DeadLettered;
+            }
             return EmitOutcome::BacklogFull;
         }
         let line = serde_json::to_string(&ev).unwrap_or_default();
@@ -833,6 +1035,9 @@ impl Ctx {
             if !digest.is_empty() {
                 self.seen.lock().await.remove(&digest);
             }
+            if self.dlq.push(&ev, DlqReason::OutboxWriteFailed).await == DlqPush::Stored {
+                return EmitOutcome::DeadLettered;
+            }
             return EmitOutcome::Failed;
         }
         // stdout mirror for a supervising parent (protocol surface — stays
@@ -847,9 +1052,104 @@ impl Ctx {
         debug!("event dispatched to outbox");
         if let Some(wh) = &self.webhook {
             let wh = wh.clone();
-            tokio::spawn(async move { wh.post_event(&line).await });
+            // Lane 7: a webhook delivery failure dead-letters the event
+            // (the outbox record stays; the DLQ entry is the replay unit
+            // for the webhook hop specifically).
+            let dlq = self.dlq.clone();
+            let ev2 = ev.clone();
+            tokio::spawn(async move {
+                if !wh.post_event(&line).await {
+                    dlq.push(&ev2, DlqReason::WebhookDeliveryFailed).await;
+                }
+            });
         }
         EmitOutcome::Persisted
+    }
+
+    /// Replay dead-lettered events (Lane 7). Operator-invoked only —
+    /// there is no automatic retry loop, so nothing retries forever.
+    /// WEBHOOK_DELIVERY_FAILED entries re-POST (their event is already
+    /// in the outbox; re-appending would duplicate it); all other
+    /// reasons re-append to the outbox, honoring the OD-3 backlog cap.
+    /// Entries at the attempt ceiling are named exhausted and kept.
+    async fn dlq_replay(&self, filter: Option<&str>) -> DlqReplayReport {
+        let _l = self.dlq.lock.lock().await;
+        let mut report = DlqReplayReport::default();
+        let mut kept: Vec<DlqEntry> = Vec::new();
+        for mut entry in self.dlq.read_entries() {
+            let corr = entry
+                .event
+                .get("correlation_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if let Some(f) = filter {
+                if corr != f {
+                    kept.push(entry);
+                    continue;
+                }
+            }
+            if entry.attempts >= self.dlq.max_attempts {
+                report.exhausted += 1;
+                kept.push(entry);
+                continue;
+            }
+            entry.attempts += 1;
+            entry.last_attempt_ts = now_iso();
+            let delivered = if entry.reason == DlqReason::WebhookDeliveryFailed.code() {
+                match &self.webhook {
+                    Some(wh) => {
+                        let body = serde_json::to_string(&entry.event).unwrap_or_default();
+                        wh.post_event(&body).await
+                    }
+                    None => false,
+                }
+            } else {
+                let current_bytes = tokio::fs::metadata(&self.outbox)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                if !backlog_admits(current_bytes, self.cfg.bp_max_outbox_bytes) {
+                    false
+                } else {
+                    // Synchronous append, same as Dlq::push: replay runs
+                    // under the DLQ lock with no concurrent writer, and a
+                    // std::fs write is complete when it returns — an
+                    // earlier tokio::fs version of this append reported
+                    // Ok while the bytes never landed (test-caught).
+                    use std::io::Write as _;
+                    let line = serde_json::to_string(&entry.event).unwrap_or_default();
+                    let _g = self.outbox_lock.lock().await;
+                    match std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(&self.outbox)
+                    {
+                        Ok(mut f) => f.write_all(format!("{}\n", line).as_bytes()).is_ok(),
+                        Err(_) => false,
+                    }
+                }
+            };
+            if delivered {
+                report.replayed += 1;
+            } else {
+                report.still_dead += 1;
+                kept.push(entry);
+            }
+        }
+        report.remaining = kept.len();
+        // tmp + rename under the lock: a kill -9 mid-rewrite leaves the
+        // old or the new DLQ, never a torn mix.
+        let tmp = self.dlq.path.with_extension("jsonl.replay-tmp");
+        let body: String = kept
+            .iter()
+            .filter_map(|e| serde_json::to_string(e).ok())
+            .map(|l| l + "\n")
+            .collect();
+        if std::fs::write(&tmp, body).is_ok() {
+            let _ = std::fs::rename(&tmp, &self.dlq.path);
+        }
+        report
     }
 }
 
@@ -1330,11 +1630,13 @@ async fn file_watch_task(ctx: Arc<Ctx>, w: Watch) {
                 let span = info_span!("watch.fire", watch_id = %w.id, watch_kind = "file");
                 let _g = span.enter();
                 let event_id = new_event_id();
-                let (code, out) = run_action_counted(&ctx, &w, &[("EVENT_ID", event_id.as_str())]).await;
+                let correlation_id = new_event_id();
+                let (code, out) = run_action_counted(&ctx, &w, &[("EVENT_ID", event_id.as_str()), ("EVENT_CORRELATION_ID", correlation_id.as_str())]).await;
                 let seq = ctx.next_seq(&w.id).await;
                 ctx.emit(
                     Event::new(event_id, w.id.clone(), w.emit_kind.clone(), code, out)
-                        .with_source_key(format!("seq:{}", seq)),
+                        .with_source_key(format!("seq:{}", seq))
+                        .with_correlation(correlation_id),
                 )
                 .await;
             }
@@ -1394,8 +1696,9 @@ async fn ledger_task(ctx: Arc<Ctx>, w: Watch) {
                 let event_id = new_event_id();
                 let span = info_span!("watch.fire", watch_id = %w.id, watch_kind = "ledger", event_id = %event_id);
                 let _g = span.enter();
+                let correlation_id = new_event_id();
                 let (code, out) =
-                    run_action_counted(&ctx, &w, &[("EVENT_LINE", line), ("EVENT_ID", event_id.as_str())])
+                    run_action_counted(&ctx, &w, &[("EVENT_LINE", line), ("EVENT_ID", event_id.as_str()), ("EVENT_CORRELATION_ID", correlation_id.as_str())])
                         .await;
                 ctx.emit(
                     Event::new(
@@ -1405,7 +1708,8 @@ async fn ledger_task(ctx: Arc<Ctx>, w: Watch) {
                         code,
                         format!("{}\n{}", head_str(line, 500), out),
                     )
-                    .with_source_key(format!("ledger:{}:{}", w.path, line_off)),
+                    .with_source_key(format!("ledger:{}:{}", w.path, line_off))
+                    .with_correlation(correlation_id),
                 )
                 .await;
                 line_off += (line.len() + 1) as u64;
@@ -1448,7 +1752,8 @@ async fn interval_task(ctx: Arc<Ctx>, w: Watch) {
         let event_id = new_event_id();
         let span = info_span!("watch.fire", watch_id = %w.id, watch_kind = "interval", event_id = %event_id);
         let _g = span.enter();
-        let (code, out) = run_action_counted(&ctx, &w, &[("EVENT_ID", event_id.as_str())]).await;
+        let correlation_id = new_event_id();
+        let (code, out) = run_action_counted(&ctx, &w, &[("EVENT_ID", event_id.as_str()), ("EVENT_CORRELATION_ID", correlation_id.as_str())]).await;
         let mut fire = w.fire_on_exit.contains(&code);
         if w.on_change_only {
             let mut h = Sha256::new();
@@ -1482,7 +1787,8 @@ async fn interval_task(ctx: Arc<Ctx>, w: Watch) {
                     code,
                     out,
                 )
-                .with_source_key(format!("seq:{}", seq)),
+                .with_source_key(format!("seq:{}", seq))
+                .with_correlation(correlation_id),
             )
             .await;
         }
@@ -1596,6 +1902,12 @@ struct Cmd {
     /// ack cmd: lines consumed by that consumer.
     #[serde(default)]
     offset: Option<u64>,
+    /// Lane 7: chain correlation id. On `emit`, a consumer emitting a
+    /// derived event passes the parent event's correlation_id so the
+    /// chain keeps one id; absent = minted at ingress. On `dlq_replay`,
+    /// acts as the filter (only entries with this correlation_id).
+    #[serde(default)]
+    correlation_id: String,
 }
 
 async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Sender<bool>) {
@@ -1629,9 +1941,10 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
                         serde_json::json!({"id": w.id, "kind": w.kind, "emit_kind": w.emit_kind})
                     })
                     .collect();
+                let (dlq_entries, _) = ctx.dlq.status().await;
                 println!(
                     "{}",
-                    serde_json::json!({"ok": true, "uptime_secs": uptime_secs.max(0), "watches": watches})
+                    serde_json::json!({"ok": true, "uptime_secs": uptime_secs.max(0), "watches": watches, "dlq_entries": dlq_entries})
                 );
             }
             "emit" => {
@@ -1649,10 +1962,28 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
                 if !cmd.event_key.is_empty() {
                     ev = ev.with_source_key(format!("key:{}", cmd.event_key));
                 }
+                // Lane 7: caller-propagated chain id, else minted in emit.
+                if !cmd.correlation_id.is_empty() {
+                    ev = ev.with_correlation(cmd.correlation_id.clone());
+                }
+                let used_correlation = if ev.correlation_id.is_empty() {
+                    "(minted at ingress)".to_string()
+                } else {
+                    ev.correlation_id.clone()
+                };
                 let outcome = ctx.emit(ev).await;
                 match outcome {
                     EmitOutcome::Persisted => {
-                        println!("{}", serde_json::json!({"ok": true}));
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": true, "correlation_id": used_correlation})
+                        );
+                    }
+                    EmitOutcome::DeadLettered => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": false, "dead_lettered": true, "correlation_id": used_correlation, "error": "event refused by an admission gate but persisted to the DLQ; replay with dlq_replay after the cause is fixed"})
+                        );
                     }
                     EmitOutcome::Duplicate => {
                         println!(
@@ -1723,6 +2054,25 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
                         serde_json::json!({"ok": false, "archived": false, "reason": why})
                     ),
                 }
+            }
+            "dlq_status" => {
+                let (entries, bytes) = ctx.dlq.status().await;
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": true, "dlq_entries": entries, "dlq_bytes": bytes, "dlq_max_bytes": ctx.cfg.dlq_max_bytes, "dlq_max_entries": ctx.cfg.dlq_max_entries, "dlq_max_attempts": ctx.cfg.dlq_max_attempts})
+                );
+            }
+            "dlq_replay" => {
+                let filter = if cmd.correlation_id.is_empty() {
+                    None
+                } else {
+                    Some(cmd.correlation_id.as_str())
+                };
+                let rep = ctx.dlq_replay(filter).await;
+                println!(
+                    "{}",
+                    serde_json::json!({"ok": true, "replayed": rep.replayed, "still_dead": rep.still_dead, "exhausted": rep.exhausted, "remaining": rep.remaining})
+                );
             }
             "reload" => {
                 match load_config(&cfg_path, &args) {
@@ -2057,6 +2407,20 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
     cfg.state_dir = state_dir.to_string_lossy().to_string();
     // Torn-tail recovery must precede the first emit and any reload loop.
     recover_outbox_torn_tail(&expand(&cfg.outbox));
+    // Lane 7: same evidence-first recovery for the DLQ file — a kill -9
+    // mid-append must not leave a torn dead-letter record either.
+    let dlq_path = if cfg.dlq_path.trim().is_empty() {
+        state_dir.join("dlq.jsonl")
+    } else {
+        expand(&cfg.dlq_path)
+    };
+    recover_outbox_torn_tail(&dlq_path);
+    let dlq = Dlq::new(
+        dlq_path,
+        cfg.dlq_max_bytes,
+        cfg.dlq_max_entries,
+        cfg.dlq_max_attempts,
+    );
     let started = jiff::Timestamp::now();
     info!(
         watches = cfg.watch.len(),
@@ -2102,6 +2466,7 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
             in_flight: in_flight.clone(),
             seen: seen.clone(),
             seqs: seqs.clone(),
+            dlq: dlq.clone(),
         });
         if let Some(parent) = ctx.outbox.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
@@ -2616,6 +2981,131 @@ mod tests {
         assert!(!WebhookError::Fatal(StatusCode::BAD_REQUEST).is_retryable());
         assert!(!WebhookError::Fatal(StatusCode::UNAUTHORIZED).is_retryable());
         assert!(!WebhookError::Fatal(StatusCode::NOT_FOUND).is_retryable());
+    }
+
+    #[test]
+    fn event_serializes_with_correlation_id() {
+        let ev = Event::new(new_event_id(), "w1", "test.kind", 0, "out")
+            .with_correlation("corr-abc".into());
+        let v: serde_json::Value = serde_json::to_value(&ev).unwrap();
+        assert_eq!(v["correlation_id"], "corr-abc");
+        // empty correlation is omitted (pre-Lane-7 readers unaffected)
+        let ev2 = Event::new(new_event_id(), "w1", "test.kind", 0, "out");
+        let v2: serde_json::Value = serde_json::to_value(&ev2).unwrap();
+        assert!(v2.get("correlation_id").is_none());
+    }
+
+    fn test_ctx(dir: &tempfile::TempDir, outbox_bytes_cap: u64) -> Ctx {
+        let cfg_text = format!(
+            "state_dir = \"{}\"\noutbox = \"{}\"\nbp_max_outbox_bytes = {}\n",
+            dir.path().display(),
+            dir.path().join("events.jsonl").display(),
+            outbox_bytes_cap
+        );
+        let p = dir.path().join("eventd.toml");
+        std::fs::write(&p, cfg_text).unwrap();
+        let cfg = load_config(&p, &no_args()).unwrap();
+        Ctx {
+            cfg,
+            state_dir: dir.path().to_path_buf(),
+            outbox: dir.path().join("events.jsonl"),
+            outbox_lock: Mutex::new(()),
+            started: jiff::Timestamp::now(),
+            webhook: None,
+            bp: backpressure::Backpressure::new(64, 70, 90).unwrap(),
+            in_flight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            seen: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+            dlq: Dlq::new(dir.path().join("dlq.jsonl"), 1_000_000, 100, 5),
+            seqs: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    #[tokio::test]
+    async fn emit_mints_correlation_when_absent_and_keeps_supplied_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(&dir, 1_000_000);
+        let o = ctx
+            .emit(Event::new(new_event_id(), "stdio", "hop.one", 0, "a"))
+            .await;
+        assert_eq!(o, EmitOutcome::Persisted);
+        let o = ctx
+            .emit(
+                Event::new(new_event_id(), "stdio", "hop.two", 0, "b")
+                    .with_correlation("chain-1".into()),
+            )
+            .await;
+        assert_eq!(o, EmitOutcome::Persisted);
+        let text = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        let minted = lines[0]["correlation_id"].as_str().unwrap();
+        assert_eq!(minted.len(), 32, "minted id is the 128-bit hex form");
+        assert_eq!(lines[1]["correlation_id"], "chain-1");
+    }
+
+    #[tokio::test]
+    async fn backlog_refusal_dead_letters_and_replay_recovers() {
+        let dir = tempfile::tempdir().unwrap();
+        // cap 0: every emit hits the OD-3 backlog gate
+        let mut ctx = test_ctx(&dir, 0);
+        let o = ctx
+            .emit(
+                Event::new(new_event_id(), "stdio", "lost.then.found", 0, "payload")
+                    .with_correlation("chain-9".into()),
+            )
+            .await;
+        assert_eq!(o, EmitOutcome::DeadLettered);
+        let (n, _) = ctx.dlq.status().await;
+        assert_eq!(n, 1);
+        let entries = ctx.dlq.read_entries();
+        assert_eq!(entries[0].reason, "BACKLOG_FULL");
+        assert_eq!(entries[0].event["correlation_id"], "chain-9");
+        // replay while the cause persists: stays dead, attempts increment
+        let rep = ctx.dlq_replay(None).await;
+        assert_eq!(rep.replayed, 0);
+        assert_eq!(rep.still_dead, 1);
+        assert_eq!(ctx.dlq.read_entries()[0].attempts, 2);
+        // fix the cause (raise the cap): replay lands it in the outbox
+        ctx.cfg.bp_max_outbox_bytes = 1_000_000;
+        let rep = ctx.dlq_replay(None).await;
+        assert_eq!(rep.replayed, 1);
+        assert_eq!(rep.remaining, 0);
+        let text = std::fs::read_to_string(dir.path().join("events.jsonl")).unwrap();
+        assert!(text.contains("lost.then.found"));
+        assert!(text.contains("chain-9"));
+    }
+
+    #[tokio::test]
+    async fn dlq_byte_cap_refuses_receipted_not_silent() {
+        let dir = tempfile::tempdir().unwrap();
+        let dlq = Dlq::new(dir.path().join("dlq.jsonl"), 10, 100, 5);
+        let ev = Event::new(new_event_id(), "stdio", "k", 0, "x".repeat(200));
+        // entry JSON alone exceeds the 10-byte cap on the second push;
+        // the first push checks pre-append size (0 < 10) so it stores.
+        assert_eq!(dlq.push(&ev, DlqReason::BacklogFull).await, DlqPush::Stored);
+        assert_eq!(dlq.push(&ev, DlqReason::BacklogFull).await, DlqPush::Full);
+    }
+
+    #[tokio::test]
+    async fn dlq_replay_exhaustion_is_terminal_and_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(&dir, 0); // cause never fixed
+        ctx.emit(
+            Event::new(new_event_id(), "stdio", "doomed", 0, "p")
+                .with_correlation("chain-x".into()),
+        )
+        .await;
+        // attempts: 1 (initial) + 4 replays = 5 = ceiling; 5th replay names it
+        for _ in 0..4 {
+            ctx.dlq_replay(None).await;
+        }
+        let rep = ctx.dlq_replay(None).await;
+        assert_eq!(rep.exhausted, 1);
+        assert_eq!(rep.still_dead, 0);
+        assert_eq!(rep.remaining, 1, "exhausted entries are kept, not dropped");
     }
 
     #[tokio::test]
