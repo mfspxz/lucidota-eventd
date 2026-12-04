@@ -7,6 +7,19 @@ state_dir = "~/workspace/eventd/state"
 outbox = "~/workspace/eventd/state/events.jsonl"
 heartbeat_path = "~/workspace/eventd/state/heartbeat"
 heartbeat_secs = 30
+# Wave 1A (2026-12-04): backpressure admission in Ctx::emit (fabric-graph
+# decision semantics). Depth = in-flight action count (eventd tracks no
+# consumer offsets). bp_max_queued = max concurrent actions admitted.
+bp_max_queued = 64
+bp_elevated_pct = 70
+bp_critical_pct = 90
+# Wave 1A: dedup window — identical content re-emitted inside 300s is a
+# duplicate delivery and is not appended to the outbox twice.
+dedup_window_secs = 300
+# OD-3 (2026-12-04): persistent backlog bound — hard byte cap on the
+# outbox (256 MiB; ~14 MiB at Wave 1A start). At the cap, emit refuses
+# with a surfaced error; the backlog is never silently truncated or shed.
+bp_max_outbox_bytes = 268435456
 
 # --- lane monitor: was a 5-min cron burning ~288 worker turns/day.
 # Now: eventd runs the check as a subprocess; only exit 2 (new alert)
@@ -41,6 +54,21 @@ recursive_paths = ["~/workspace/tentacle-corp"]
 ignore_dirs = ["hidden_files", "target", ".git", "__pycache__", "node_modules", ".venv"]
 debounce_secs = 120
 run = "python3 ~/workspace/system/geppetto-wave.py"
+emit_kind = "geppetto.wave"
+action_timeout_secs = 1800
+
+# --- geppetto immediate trigger (geppetto-event-triggers goal, 2026-11-27):
+# writing/touching the drop file fires a wave NOW via the trigger inlet,
+# bypassing the delta SKIP. NOTE: config landed 2026-11-27 but NOT loaded —
+# loading needs `./restart.sh restart`, deferred while the platform EPERM
+# spawn-denial storm is live (a failed respawn would take eventd down).
+# Until loaded, `geppetto-trigger.py watch-fs` provides the same trigger.
+[[watch]]
+id = "geppetto-drop"
+kind = "file"
+paths = ["~/workspace/system/geppetto-trigger.drop"]
+debounce_secs = 5
+run = "python3 ~/workspace/system/geppetto-trigger.py fire --source fs"
 emit_kind = "geppetto.wave"
 action_timeout_secs = 1800
 
@@ -129,14 +157,18 @@ action_timeout_secs = 120
 
 # --- gmail incoming: IMAP IDLE watcher appends reply triggers here; every
 # append becomes a gmail.incoming outbox event -> eventd-alerts wakes agent.
-[[watch]]
-id = "gmail-incoming"
-kind = "file"
-paths = ["~/workspace/goals/bougie-apartment-fund/files/1000-today/pipeline/triggers/gmail-incoming.jsonl"]
-debounce_secs = 5
-run = "tail -n 5 ~/workspace/goals/bougie-apartment-fund/files/1000-today/pipeline/triggers/gmail-incoming.jsonl"
-emit_kind = "gmail.incoming"
-action_timeout_secs = 30
+# DISABLED 2026-12-04 (Wave 1A config repair): the bougie-apartment-fund
+# goal tree no longer exists on this VM, so the trigger path is gone and
+# --check flagged it. Block preserved verbatim; re-enable by restoring the
+# pipeline tree, uncommenting, --check, and restarting eventd.
+#[[watch]]
+#id = "gmail-incoming"
+#kind = "file"
+#paths = ["~/workspace/goals/bougie-apartment-fund/files/1000-today/pipeline/triggers/gmail-incoming.jsonl"]
+#debounce_secs = 5
+#run = "tail -n 5 ~/workspace/goals/bougie-apartment-fund/files/1000-today/pipeline/triggers/gmail-incoming.jsonl"
+#emit_kind = "gmail.incoming"
+#action_timeout_secs = 30
 
 # --- hypertimeline prior-art triggers (Zack 2026-10-10: NO POLL — event-driven).
 # When an audit finishes, a red-team wave finishes, or a major problem is solved,
@@ -164,23 +196,27 @@ fire_on_exit = [2]
 emit_kind = "checkpoint.refresh"
 action_timeout_secs = 120
 
-[[watch]]
-id = "hypertimeline-audit"
-kind = "file"
-recursive_paths = ["~/workspace/dogfood/audit"]
-debounce_secs = 60
-run = "bash ~/workspace/bin/hypertimeline-detect.sh audit"
-emit_kind = "hypertimeline.audit-done"
-action_timeout_secs = 60
+# DISABLED 2026-12-04 (Wave 1A config repair): ~/workspace/dogfood no
+# longer exists on this VM (both watch roots gone; --check flagged 4
+# problems). Blocks preserved verbatim; re-enable by restoring the
+# dogfood tree, uncommenting, --check, and restarting eventd.
+#[[watch]]
+#id = "hypertimeline-audit"
+#kind = "file"
+#recursive_paths = ["~/workspace/dogfood/audit"]
+#debounce_secs = 60
+#run = "bash ~/workspace/bin/hypertimeline-detect.sh audit"
+#emit_kind = "hypertimeline.audit-done"
+#action_timeout_secs = 60
 
-[[watch]]
-id = "hypertimeline-scoreboard"
-kind = "file"
-paths = ["~/workspace/dogfood/track-j/SWARM-SCOREBOARD.md"]
-debounce_secs = 60
-run = "bash ~/workspace/bin/hypertimeline-detect.sh scoreboard"
-emit_kind = "hypertimeline.wave-done"
-action_timeout_secs = 60
+#[[watch]]
+#id = "hypertimeline-scoreboard"
+#kind = "file"
+#paths = ["~/workspace/dogfood/track-j/SWARM-SCOREBOARD.md"]
+#debounce_secs = 60
+#run = "bash ~/workspace/bin/hypertimeline-detect.sh scoreboard"
+#emit_kind = "hypertimeline.wave-done"
+#action_timeout_secs = 60
 
 [[watch]]
 id = "hypertimeline-falsification"
@@ -294,7 +330,11 @@ action_timeout_secs = 60
 [[watch]]
 id = "cancan-data"
 kind = "file"
-paths = ["~/ledger/ledger-0001.jsonl", "~/workspace/drive-archive-embed/BUILD_LEDGER.md", "~/workspace/drive-archive-embed/work/coverage.json", "~/workspace/drive-archive-embed/work/embed6_out0.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out1.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out2.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out3.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out4.jsonl.tmp", "~/workspace/drive-archive-embed/work/embed6_out5.jsonl.tmp"]
+# 2026-12-04 (Wave 1A): the six embed6_out*.jsonl.tmp paths were removed
+# from this watch — they are transient embed-run outputs that exist only
+# while an embed run is live, so --check permanently flagged them and the
+# watch could never be "clean". The persistent sources stay watched.
+paths = ["~/ledger/ledger-0001.jsonl", "~/workspace/drive-archive-embed/BUILD_LEDGER.md", "~/workspace/drive-archive-embed/work/coverage.json"]
 recursive_paths = ["~/workspace/organelle/factory/jobs"]
 ignore_dirs = ["target", ".git", "__pycache__"]
 debounce_secs = 120
@@ -466,4 +506,86 @@ recursive_paths = ["~/workspace/noter/dev-loop/receipts"]
 debounce_secs = 30
 run = "ls ~/workspace/noter/dev-loop/receipts/ | tail -5"
 emit_kind = "devloop.receipt"
+action_timeout_secs = 60
+
+# --- factory doctor (factory-remediator, ARMED 2026-11-24 on Zack's
+# explicit order). Interval-change watch, not a cron: the cycle is a
+# silent no-op (exit 0) when every factory job is healthy or terminal;
+# exit 2 (a repair ran, or a job still needs attention) emits
+# factory.sweep. The agent itself appends factory.repair / factory.alert
+# lines to this outbox; eventd-alerts wakes the parent on factory.alert.
+# Repairs are bounded by the agent (SPEC section 5: 3/job/24h, backoff,
+# 3-scheduler cap, fail-closed on unknown). Disarm: delete
+# ~/workspace/factory-remediator/ARMED (repairs stop; detection stays).
+[[watch]]
+id = "factory-doctor"
+kind = "interval"
+every_secs = 300
+run = "bash ~/workspace/factory-remediator/bin/armed-cycle.sh"
+fire_on_exit = [2]
+emit_kind = "factory.sweep"
+action_timeout_secs = 600
+
+# --- disk free floor (INX-110, 2026-11-24): /home free-space watch at
+# the 20G floor from Zack's disk/OOM watch order. Interval watch; the
+# probe is deterministic and silent (exit 0) at/above the floor; exit 2
+# below the floor becomes exactly one disk.low event per tick in the
+# outbox. Disk is warn-only — this watch never deletes anything.
+[[watch]]
+id = "disk-free"
+kind = "interval"
+every_secs = 300
+run = "bash ~/workspace/eventd/check-disk-free.sh"
+fire_on_exit = [2]
+emit_kind = "disk.low"
+action_timeout_secs = 60
+
+# --- Theme A probe harness (CCW-197, 2026-11-24): change-detect watch on the
+# cutecity.cc site trees and the deployed version id. File watch, NOT a timer
+# cron: eventd fires on tree changes / version-id changes only; the action is
+# the read-only surface probe harness (CCW-002) against the live homepage.
+# The deployed version id lives in cutecity-production/deployed-version-id.txt
+# (updated by whichever lane deploys; CF version UUID is UNKNOWN in-record).
+[[watch]]
+id = "cutecity-theme-a-probe"
+kind = "file"
+paths = ["~/workspace/cutecity-production/deployed-version-id.txt"]
+recursive_paths = ["~/workspace/cutecity-production/export-candidate", "~/workspace/cutecity-auth-fix"]
+ignore_dirs = ["target", ".git", "__pycache__", "node_modules"]
+debounce_secs = 60
+run = "bash ~/workspace/cutecity-production/surface-probe-harness.sh https://cutecity.cc/"
+emit_kind = "cutecity.probe"
+action_timeout_secs = 120
+
+# --- census L-EVENT pilot (OPERATION ABOLISH THE BUREAUCRACY, 2026-12-01):
+# eventd file watches emit no changed paths (file_watch_task discards
+# notify paths), so per-repo attribution happens in the action: this
+# watch is scoped to ONE census-tracked repo tree and its action
+# (census_event_bridge.py) appends {"repo": ...} to the census
+# drop-box ~/workspace/abolish-bureaucracy/census/incremental/events.jsonl,
+# which census_incremental.py --event consumes. Estate-wide coverage
+# is blocked on an eventd patch to emit paths (see L-EVENT-RESULT.md):
+# fs.inotify.max_user_watches=63737 < 231,594 workspace dirs, so one
+# recursive ~/workspace watch cannot cover the estate.
+[[watch]]
+id = "census-incremental"
+kind = "file"
+recursive_paths = ["~/workspace/briefing-gen"]
+ignore_dirs = [".git", "target", "__pycache__", "node_modules", ".venv"]
+debounce_secs = 5
+run = "python3 ~/workspace/abolish-bureaucracy/census/incremental/census_event_bridge.py /home/hatch/workspace/briefing-gen"
+emit_kind = "census.change"
+action_timeout_secs = 60
+
+# --- capreg reconciliation trigger (OPERATION ABOLISH THE BUREAUCRACY §9,
+# 2026-12-01): operator order lifting the 2026-11-29 stop for this wiring;
+# the reconciler is idempotent — non-registry firings are exact no-ops.
+[[watch]]
+id = "capreg-reconciliation"
+kind = "file"
+recursive_paths = ["~/workspace/capability-registry"]
+ignore_dirs = [".git", "target", "__pycache__", "node_modules", ".venv"]
+debounce_secs = 5
+run = "python3 ~/workspace/abolish-bureaucracy/census/reconciliation/caprecon.py run --derived /home/hatch/workspace/sun-eater/closure-matrix.jsonl:capability"
+emit_kind = "capreg.reconciliation"
 action_timeout_secs = 60

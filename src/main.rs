@@ -78,6 +78,54 @@ struct Config {
     webhook_max_retries: u32,
     #[serde(default = "default_webhook_deadline")]
     webhook_deadline_secs: u64,
+    // backpressure (Wave 1A, 2026-12-04): bounds for the fabric-graph
+    // admission decision consulted in Ctx::emit(). Depth source is the
+    // in-flight action count (see Ctx::emit) — eventd tracks no consumer
+    // offsets, so outbox-growth bounding stays UNKNOWN until consumers
+    // report offsets (Lane C wiring plan §1).
+    #[serde(default = "default_bp_max_queued")]
+    bp_max_queued: usize,
+    #[serde(default = "default_bp_elevated_pct")]
+    bp_elevated_pct: u8,
+    #[serde(default = "default_bp_critical_pct")]
+    bp_critical_pct: u8,
+    // dedup (Wave 1A, 2026-12-04): an event whose content digest was seen
+    // within this window is a duplicate delivery and is not re-appended.
+    #[serde(default = "default_dedup_window_secs")]
+    dedup_window_secs: u64,
+    // persistent backlog bound (OD-3, operator decision 2026-12-04: bound
+    // BOTH in-flight work AND persistent backlog growth — "limiting
+    // concurrency alone does not prevent storage exhaustion"). Hard cap
+    // on outbox size in bytes; at the cap, emit REFUSES with a surfaced,
+    // logged outcome — no silent drops, no silent truncation. Rotation /
+    // archival of the outbox is a consumer-side concern; this daemon
+    // never destroys persisted events to make room.
+    #[serde(default = "default_bp_max_outbox_bytes")]
+    bp_max_outbox_bytes: u64,
+}
+
+fn default_bp_max_outbox_bytes() -> u64 {
+    // 256 MiB. Production outbox at Wave 1A start: ~14 MiB / 61k lines.
+    268_435_456
+}
+
+/// OD-3 backlog admission: pure, so the cap behavior is unit-testable.
+/// Refuses iff the current outbox size is already at or over the cap.
+fn backlog_admits(current_bytes: u64, cap_bytes: u64) -> bool {
+    current_bytes < cap_bytes
+}
+
+fn default_bp_max_queued() -> usize {
+    64
+}
+fn default_bp_elevated_pct() -> u8 {
+    70
+}
+fn default_bp_critical_pct() -> u8 {
+    90
+}
+fn default_dedup_window_secs() -> u64 {
+    300
 }
 
 fn default_state_dir() -> String {
@@ -358,6 +406,106 @@ impl Webhook {
 
 // ---------------------------------------------------------------- daemon ctx
 
+/// Backpressure decision type, vendored verbatim in semantics from
+/// fabric-graph/backpressure.rs (dispatch-fabric, T057) under the Wave 1A
+/// operator correction (2026-12-04): a pure function of queue depth —
+/// deterministic watermarks, admission rejects iff depth >= max_queued,
+/// and a rejection must be surfaced, never silently dropped. Vendored
+/// rather than path-depended because eventd is a standalone repo with no
+/// fabric dependency and the hard gate for the cross-repo path dep has
+/// not run; the decision logic and its tests below mirror the source.
+mod backpressure {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PressureLevel {
+        Normal,
+        Elevated,
+        Critical,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Admission {
+        Admit,
+        RejectBackpressure,
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    pub struct Backpressure {
+        max_queued: usize,
+        elevated_pct: u8,
+        critical_pct: u8,
+    }
+
+    impl Backpressure {
+        /// Mirrors fabric QueueBounds::new validation:
+        /// max_queued >= 1 and 0 < elevated < critical <= 100.
+        pub fn new(max_queued: usize, elevated_pct: u8, critical_pct: u8) -> Option<Self> {
+            if max_queued == 0
+                || elevated_pct == 0
+                || critical_pct == 0
+                || elevated_pct >= critical_pct
+                || critical_pct > 100
+            {
+                return None;
+            }
+            Some(Self {
+                max_queued,
+                elevated_pct,
+                critical_pct,
+            })
+        }
+
+        fn elevated_at(&self) -> usize {
+            self.max_queued
+                .saturating_mul(self.elevated_pct as usize)
+                .saturating_add(99)
+                / 100
+        }
+
+        fn critical_at(&self) -> usize {
+            self.max_queued
+                .saturating_mul(self.critical_pct as usize)
+                .saturating_add(99)
+                / 100
+        }
+
+        pub fn level(&self, queued: usize) -> PressureLevel {
+            if queued >= self.critical_at() {
+                PressureLevel::Critical
+            } else if queued >= self.elevated_at() {
+                PressureLevel::Elevated
+            } else {
+                PressureLevel::Normal
+            }
+        }
+
+        pub fn admit(&self, queued: usize) -> Admission {
+            if queued >= self.max_queued {
+                Admission::RejectBackpressure
+            } else {
+                Admission::Admit
+            }
+        }
+    }
+}
+
+/// Outcome of one Ctx::emit() call. The stdio emit command acks on this,
+/// so every non-persisted outcome is surfaced to the caller by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmitOutcome {
+    Persisted,
+    /// Same content digest seen within the dedup window: duplicate
+    /// delivery, intentionally not appended.
+    Duplicate,
+    /// Backpressure admission refused at current in-flight depth.
+    BackpressureRejected,
+    /// OD-3: persistent outbox backlog is at its byte cap; refused,
+    /// surfaced, and logged — the persisted backlog is never truncated
+    /// or shed silently to make room.
+    BacklogFull,
+    /// Outbox append failed.
+    Failed,
+}
+
 struct Ctx {
     cfg: Config,
     state_dir: PathBuf,
@@ -365,10 +513,87 @@ struct Ctx {
     outbox_lock: Mutex<()>,
     started: jiff::Timestamp,
     webhook: Option<Webhook>,
+    /// Admission controller consulted before every outbox append.
+    bp: backpressure::Backpressure,
+    /// In-flight watch actions (the depth source for `bp`).
+    in_flight: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Dedup: content digest -> last-seen epoch millis. Seeded from the
+    /// existing outbox at startup (digests inside the window only), so
+    /// dedup survives restarts. Shared (Arc) across config reloads.
+    seen: std::sync::Arc<Mutex<std::collections::HashMap<String, i64>>>,
+}
+
+/// Stable content identity for an event: sha256 over the fields that make
+/// two deliveries "the same event" (watch, kind, exit, output). The random
+/// `id` and the `ts` are deliberately excluded — Lane 2 proved duplicates
+/// are delivered with fresh random ids, so identity must not use them.
+fn event_digest(watch_id: &str, kind: &str, exit: i32, output: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(watch_id.as_bytes());
+    h.update(b"\0");
+    h.update(kind.as_bytes());
+    h.update(b"\0");
+    h.update(exit.to_string().as_bytes());
+    h.update(b"\0");
+    h.update(output.as_bytes());
+    format!("{:x}", h.finalize())
+}
+
+/// Seed the dedup set from the outbox: parse each line, keep digests whose
+/// event ts falls inside the dedup window ending now.
+fn seed_seen_from_outbox(outbox: &Path, window_secs: u64) -> std::collections::HashMap<String, i64> {
+    let mut map = std::collections::HashMap::new();
+    let Ok(text) = std::fs::read_to_string(outbox) else {
+        return map;
+    };
+    let now_ms = jiff::Timestamp::now().as_millisecond();
+    let window_ms = (window_secs as i64).saturating_mul(1000);
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let ts_ms = v
+            .get("ts")
+            .and_then(|t| t.as_str())
+            .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+            .map(|t| t.as_millisecond())
+            .unwrap_or(0);
+        if now_ms - ts_ms > window_ms {
+            continue;
+        }
+        let d = event_digest(
+            v.get("watch_id").and_then(|x| x.as_str()).unwrap_or(""),
+            v.get("kind").and_then(|x| x.as_str()).unwrap_or(""),
+            v.get("exit").and_then(|x| x.as_i64()).unwrap_or(0) as i32,
+            v.get("output").and_then(|x| x.as_str()).unwrap_or(""),
+        );
+        map.insert(d, ts_ms);
+    }
+    map
 }
 
 impl Ctx {
-    async fn emit(&self, ev: Event) {
+    /// Append the event to the outbox, behind two Wave 1A gates:
+    ///
+    /// 1. DEDUP (operator correction, 2026-12-04): if the event's content
+    ///    digest was seen within `dedup_window_secs`, this is a duplicate
+    ///    delivery (Lane 2: duplicates arrived with fresh random ids, so
+    ///    identity is content, not id) — it is NOT appended again.
+    /// 2. BACKPRESSURE (fabric-graph decision type, Lane C insertion
+    ///    point): admission is consulted against the current in-flight
+    ///    action count — the only queue depth eventd itself owns. eventd
+    ///    tracks NO consumer offsets (hooks keep their own offset files,
+    ///    e.g. ~/hooks/state/eventd-alerts/offset), so bounding outbox
+    ///    *growth* against consumer progress remains UNKNOWN until
+    ///    consumers report offsets; this gate bounds concurrent action
+    ///    load, the resource whose unbounded growth killed eventd before.
+    ///
+    /// Every refusal is returned by name and logged — never a silent
+    /// drop. Returns Persisted only when the line was actually written:
+    /// the stdio `emit` command acks on this, so a failed append must
+    /// never surface as success (BUGHUNT-TRANSPORT 2026-11-24).
+    async fn emit(&self, ev: Event) -> EmitOutcome {
         let span = info_span!(
             "event.dispatch",
             event_id = %ev.id,
@@ -377,7 +602,61 @@ impl Ctx {
             exit = ev.exit,
         );
         let _g = span.enter();
+        // --- dedup gate
+        let digest = event_digest(&ev.watch_id, &ev.kind, ev.exit, &ev.output);
+        let now_ms = jiff::Timestamp::now().as_millisecond();
+        let window_ms = (self.cfg.dedup_window_secs as i64).saturating_mul(1000);
+        {
+            let mut seen = self.seen.lock().await;
+            if let Some(&last) = seen.get(&digest) {
+                if now_ms - last < window_ms {
+                    debug!(digest = %digest, "duplicate event suppressed (dedup window)");
+                    return EmitOutcome::Duplicate;
+                }
+            }
+            seen.insert(digest.clone(), now_ms);
+            // opportunistic GC: keep the map window-bounded
+            if seen.len() > 4096 {
+                seen.retain(|_, &mut last| now_ms - last < window_ms);
+            }
+        }
+        // --- backpressure gate
+        let depth = self
+            .in_flight
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if self.bp.admit(depth) == backpressure::Admission::RejectBackpressure {
+            warn!(
+                depth,
+                level = ?self.bp.level(depth),
+                watch_id = %ev.watch_id,
+                kind = %ev.kind,
+                "backpressure: emit refused at in-flight capacity (surfaced, not dropped)"
+            );
+            // a refused event was not delivered: release its dedup claim
+            self.seen.lock().await.remove(&digest);
+            return EmitOutcome::BackpressureRejected;
+        }
+        // --- OD-3 persistent backlog gate: one stat per emit. Appends
+        // are serialized by outbox_lock below, but the stat happens
+        // before it, so racing emits can overshoot the cap by at most
+        // one line each — documented bound, not a silent gap.
+        let current_bytes = tokio::fs::metadata(&self.outbox)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(0);
+        if !backlog_admits(current_bytes, self.cfg.bp_max_outbox_bytes) {
+            warn!(
+                outbox_bytes = current_bytes,
+                cap_bytes = self.cfg.bp_max_outbox_bytes,
+                watch_id = %ev.watch_id,
+                kind = %ev.kind,
+                "OD-3 backlog cap reached: emit refused (surfaced, not dropped; backlog never truncated)"
+            );
+            self.seen.lock().await.remove(&digest);
+            return EmitOutcome::BacklogFull;
+        }
         let line = serde_json::to_string(&ev).unwrap_or_default();
+        let mut persisted = false;
         {
             let _l = self.outbox_lock.lock().await;
             match tokio::fs::OpenOptions::new()
@@ -386,11 +665,16 @@ impl Ctx {
                 .open(&self.outbox)
                 .await
             {
-                Ok(mut f) => {
-                    let _ = f.write_all(format!("{}\n", line).as_bytes()).await;
-                }
+                Ok(mut f) => match f.write_all(format!("{}\n", line).as_bytes()).await {
+                    Ok(()) => persisted = true,
+                    Err(e) => warn!("outbox write failed: {}", e),
+                },
                 Err(e) => warn!("outbox append failed: {}", e),
             }
+        }
+        if !persisted {
+            self.seen.lock().await.remove(&digest);
+            return EmitOutcome::Failed;
         }
         // stdout mirror for a supervising parent (protocol surface — stays
         // on stdout; tracing goes to stderr so the two never mix).
@@ -406,6 +690,7 @@ impl Ctx {
             let wh = wh.clone();
             tokio::spawn(async move { wh.post_event(&line).await });
         }
+        EmitOutcome::Persisted
     }
 }
 
@@ -413,11 +698,35 @@ fn tail_str(s: &str, max: usize) -> String {
     if s.len() <= max {
         return s.to_string();
     }
-    format!("...[truncated]...\n{}", &s[s.len() - max..])
+    // Char-boundary safe (BUGHUNT-TRANSPORT 2026-11-24): action output is
+    // arbitrary subprocess text; slicing at a raw byte offset panicked on
+    // multibyte chars and silently killed the calling watch task.
+    let mut start = s.len() - max;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...[truncated]...\n{}", &s[start..])
+}
+
+/// First `max` bytes of `s`, rounded down to a char boundary. Same defect
+/// class as tail_str: the ledger watch truncated lines at a raw byte offset.
+fn head_str(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 async fn run_action(w: &Watch, extra_env: &[(&str, &str)]) -> (i32, String) {
     let mut cmd = tokio::process::Command::new("sh");
+    // BUGHUNT-TRANSPORT (2026-11-24): on timeout the output() future is
+    // dropped; without kill_on_drop the "timed out" action kept running
+    // invisibly. A reported timeout must be a real one.
+    cmd.kill_on_drop(true);
     cmd.arg("-c").arg(&w.run);
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -447,6 +756,22 @@ async fn run_action(w: &Watch, extra_env: &[(&str, &str)]) -> (i32, String) {
         Ok(Err(e)) => (-2, format!("spawn failed: {}", e)),
         Err(_) => (-3, format!("action timed out after {}s", to.as_secs())),
     }
+}
+
+/// run_action with in-flight accounting: the counter Ctx::emit consults
+/// for backpressure admission. Incremented before spawn, decremented on
+/// every return path (run_action itself never panics on action failure).
+async fn run_action_counted(
+    ctx: &Ctx,
+    w: &Watch,
+    extra_env: &[(&str, &str)],
+) -> (i32, String) {
+    ctx.in_flight
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let r = run_action(w, extra_env).await;
+    ctx.in_flight
+        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    r
 }
 
 // ---------------------------------------------------------------- file watch
@@ -522,7 +847,7 @@ async fn file_watch_task(ctx: Arc<Ctx>, w: Watch) {
                 let span = info_span!("watch.fire", watch_id = %w.id, watch_kind = "file");
                 let _g = span.enter();
                 let event_id = new_event_id();
-                let (code, out) = run_action(&w, &[("EVENT_ID", event_id.as_str())]).await;
+                let (code, out) = run_action_counted(&ctx, &w, &[("EVENT_ID", event_id.as_str())]).await;
                 ctx.emit(Event::new(event_id, w.id.clone(), w.emit_kind.clone(), code, out)).await;
             }
         }
@@ -576,14 +901,14 @@ async fn ledger_task(ctx: Arc<Ctx>, w: Watch) {
                 let span = info_span!("watch.fire", watch_id = %w.id, watch_kind = "ledger", event_id = %event_id);
                 let _g = span.enter();
                 let (code, out) =
-                    run_action(&w, &[("EVENT_LINE", line), ("EVENT_ID", event_id.as_str())])
+                    run_action_counted(&ctx, &w, &[("EVENT_LINE", line), ("EVENT_ID", event_id.as_str())])
                         .await;
                 ctx.emit(Event::new(
                     event_id,
                     w.id.clone(),
                     w.emit_kind.clone(),
                     code,
-                    format!("{}\n{}", &line[..line.len().min(500)], out),
+                    format!("{}\n{}", head_str(line, 500), out),
                 ))
                 .await;
             }
@@ -598,17 +923,34 @@ async fn ledger_task(ctx: Arc<Ctx>, w: Watch) {
 async fn interval_task(ctx: Arc<Ctx>, w: Watch) {
     // Jitter the first tick so interval watches don't all fire in lockstep
     // right after a daemon (re)start.
+    //
+    // FIRST-TICK BOUND (WAVE1A, 2026-12-04 — documents the Lane-2 sandbox
+    // observation "interval watch fired 0 times in ~35s"): this task is
+    // sleep-first by design, and every_secs is floored at 30s, so the
+    // first action runs at jitter(0..5s) + max(every_secs, 30s) after
+    // spawn — i.e. 30–35s at the floor, and a full every_secs for larger
+    // configs (a 300s watch cannot fire inside any 35s window). A ~35s
+    // probe can therefore legitimately observe zero fires; the bound is
+    // first_fire <= jitter + effective_every + action_duration, surfaced
+    // in the armed log line below so the bound is checkable at runtime.
     let jitter_ms: u64 = rand::rng().random_range(0..5000);
-    debug!(watch_id = %w.id, jitter_ms, "interval watch armed");
-    sleep(Duration::from_millis(jitter_ms)).await;
     let every = Duration::from_secs(w.every_secs.max(30));
+    info!(
+        watch_id = %w.id,
+        jitter_ms,
+        configured_every_secs = w.every_secs,
+        effective_every_secs = every.as_secs(),
+        first_tick_not_before_secs = every.as_secs(),
+        "interval watch armed"
+    );
+    sleep(Duration::from_millis(jitter_ms)).await;
     let hash_file = ctx.state_dir.join(format!("interval_hash_{}.txt", w.id));
     loop {
         sleep(every).await;
         let event_id = new_event_id();
         let span = info_span!("watch.fire", watch_id = %w.id, watch_kind = "interval", event_id = %event_id);
         let _g = span.enter();
-        let (code, out) = run_action(&w, &[("EVENT_ID", event_id.as_str())]).await;
+        let (code, out) = run_action_counted(&ctx, &w, &[("EVENT_ID", event_id.as_str())]).await;
         let mut fire = w.fire_on_exit.contains(&code);
         if w.on_change_only {
             let mut h = Sha256::new();
@@ -739,7 +1081,7 @@ struct Cmd {
     detail: String,
 }
 
-async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Sender<()>) {
+async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Sender<bool>) {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -776,26 +1118,55 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
                 );
             }
             "emit" => {
-                ctx.emit(Event::new(
-                    new_event_id(),
-                    "stdio",
-                    if cmd.kind.is_empty() {
-                        "manual.emit".into()
-                    } else {
-                        cmd.kind
-                    },
-                    0,
-                    cmd.detail,
-                ))
-                .await;
-                println!("{}", serde_json::json!({"ok": true}));
+                let outcome = ctx
+                    .emit(Event::new(
+                        new_event_id(),
+                        "stdio",
+                        if cmd.kind.is_empty() {
+                            "manual.emit".into()
+                        } else {
+                            cmd.kind
+                        },
+                        0,
+                        cmd.detail,
+                    ))
+                    .await;
+                match outcome {
+                    EmitOutcome::Persisted => {
+                        println!("{}", serde_json::json!({"ok": true}));
+                    }
+                    EmitOutcome::Duplicate => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": true, "deduped": true, "note": "identical content already in outbox within dedup window; not appended again"})
+                        );
+                    }
+                    EmitOutcome::BackpressureRejected => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": false, "error": "backpressure: in-flight capacity reached; event refused, not persisted"})
+                        );
+                    }
+                    EmitOutcome::BacklogFull => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": false, "error": "backlog cap reached (OD-3): outbox at byte cap; event refused, not persisted, backlog not truncated"})
+                        );
+                    }
+                    EmitOutcome::Failed => {
+                        println!(
+                            "{}",
+                            serde_json::json!({"ok": false, "error": "outbox append failed; event not persisted"})
+                        );
+                    }
+                }
             }
             "reload" => {
                 match load_config(&cfg_path, &args) {
                     Ok(_) => {
                         info!("config reload requested");
                         println!("{}", serde_json::json!({"ok": true, "reloaded": true}));
-                        let _ = stop.send(()).await;
+                        let _ = stop.send(false).await;
                         // the outer loop re-reads the file itself.
                     }
                     Err(e) => {
@@ -810,7 +1181,7 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
             "stop" => {
                 info!("stop requested via stdio");
                 println!("{}", serde_json::json!({"ok": true, "stopping": true}));
-                let _ = stop.send(()).await;
+                let _ = stop.send(true).await;
                 break;
             }
             other => {
@@ -822,6 +1193,12 @@ async fn stdio_task(ctx: Arc<Ctx>, cfg_path: PathBuf, args: Args, stop: mpsc::Se
             }
         }
     }
+    // BUGHUNT-TRANSPORT (2026-11-24): reaching here via stdin EOF used to be
+    // silent — the daemon kept running (watches + heartbeat alive) with the
+    // protocol surface dead and nothing in the log saying so. Production
+    // launches with stdin closed on purpose (restart.sh), so this is a
+    // warning, not a shutdown.
+    warn!("stdio task ended (stop, reload, or stdin EOF); protocol surface is down, watches and heartbeat continue");
 }
 
 /// Load config with layering: TOML file < EVENTD_* env vars < CLI flags.
@@ -868,6 +1245,244 @@ fn load_config(path: &Path, args: &Args) -> anyhow::Result<Config> {
     Ok(cfg)
 }
 
+/// INX-045 signal witness: fd the sigaction handler writes its line to
+/// (the daemon's eventd.log, opened O_APPEND before handlers install).
+static SIGNAL_WITNESS_FD: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+extern "C" fn signal_witness_handler(
+    sig: i32,
+    info: *mut libc::siginfo_t,
+    _ctx: *mut libc::c_void,
+) {
+    let sender_pid: i32 = if info.is_null() {
+        -1
+    } else {
+        unsafe { (*info).si_pid() }
+    };
+    let name: &[u8] = match sig {
+        libc::SIGTERM => b"SIGTERM",
+        libc::SIGINT => b"SIGINT",
+        libc::SIGHUP => b"SIGHUP",
+        _ => b"SIG?",
+    };
+    // Format into a stack buffer with no allocation (async-signal-safe):
+    // "eventd killed by signal NAME sender_pid=N — terminating\n"
+    let mut buf = [0u8; 96];
+    let mut len = 0usize;
+    let mut push = |bytes: &[u8]| {
+        for &b in bytes {
+            if len < buf.len() {
+                buf[len] = b;
+                len += 1;
+            }
+        }
+    };
+    push(b"eventd killed by signal ");
+    push(name);
+    push(b" sender_pid=");
+    let mut pid = sender_pid;
+    if pid < 0 {
+        push(b"-");
+        pid = -pid;
+    }
+    let mut digits = [0u8; 12];
+    let mut nd = 0usize;
+    let mut v = pid;
+    loop {
+        digits[nd] = b'0' + (v % 10) as u8;
+        nd += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    while nd > 0 {
+        nd -= 1;
+        push(&digits[nd..nd + 1]);
+    }
+    push(b" \xe2\x80\x94 terminating\n");
+    let fd = SIGNAL_WITNESS_FD.load(std::sync::atomic::Ordering::SeqCst);
+    for target in [fd, 2] {
+        if target >= 0 {
+            unsafe {
+                libc::write(target, buf.as_ptr() as *const libc::c_void, len);
+            }
+        }
+    }
+    unsafe { libc::_exit(128 + sig) };
+}
+
+/// Install SA_SIGINFO handlers for SIGTERM/SIGINT/SIGHUP that log the
+/// signal and its sender pid before terminating (INX-045). The witness fd
+/// is opened first so the handler never allocates or opens files.
+fn install_signal_witness(state_dir: &Path) {
+    let log_path = state_dir.join("eventd.log");
+    let fd = match std::ffi::CString::new(log_path.as_os_str().as_encoded_bytes()) {
+        Ok(cs) => unsafe {
+            libc::open(
+                cs.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND,
+                0o644,
+            )
+        },
+        Err(_) => -1,
+    };
+    SIGNAL_WITNESS_FD.store(fd, std::sync::atomic::Ordering::SeqCst);
+    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        sa.sa_sigaction = signal_witness_handler as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO;
+        unsafe {
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(sig, &sa, std::ptr::null_mut());
+        }
+    }
+}
+
+/// What startup recovery should do with the outbox's trailing segment
+/// (the bytes after the last '\n'). Pure so it is unit-testable.
+#[derive(Debug, PartialEq, Eq)]
+enum TornTail {
+    /// File empty or ends with '\n': nothing to do.
+    Clean,
+    /// Trailing segment is a complete JSON value missing only its '\n'
+    /// (crash between payload write and newline flush is not possible in
+    /// emit's single write, but an external appender can leave this):
+    /// keep the event, just terminate the line.
+    CompleteLine,
+    /// Trailing segment is a partial JSON line (crash mid-append):
+    /// truncate to `keep_len` bytes so no consumer ever parses a torn
+    /// record and no offset-based consumer can double-apply it.
+    Truncate { keep_len: usize },
+}
+
+fn torn_tail_action(bytes: &[u8]) -> TornTail {
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return TornTail::Clean;
+    }
+    let keep_len = bytes
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let tail = &bytes[keep_len..];
+    if serde_json::from_slice::<serde_json::Value>(tail).is_ok() {
+        TornTail::CompleteLine
+    } else {
+        TornTail::Truncate { keep_len }
+    }
+}
+
+/// Outcome of a torn-tail recovery, for the startup log and receipts.
+#[derive(Debug, PartialEq, Eq)]
+struct TornTailReport {
+    action: String,
+    torn_bytes: usize,
+    torn_sha256: String,
+    evidence_path: Option<PathBuf>,
+}
+
+/// Preserve the raw torn bytes BEFORE any repair (operator correction,
+/// 2026-12-04): writes `<outbox>.torn-tail-<unix_secs>.bin` (exact raw
+/// bytes) plus a `.json` sidecar carrying the sha256, byte count and the
+/// repair action taken. Returns the evidence paths; repair must not
+/// proceed silently if preservation fails — callers log the failure.
+fn preserve_torn_evidence(path: &Path, torn: &[u8], action: &str) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(torn);
+    let sha = format!("{:x}", h.finalize());
+    let secs = jiff::Timestamp::now().as_second();
+    let stem = format!(
+        "{}.torn-tail-{}",
+        path.file_name()?.to_string_lossy(),
+        secs
+    );
+    let dir = path.parent()?.to_path_buf();
+    let bin_path = dir.join(format!("{}.bin", stem));
+    if std::fs::write(&bin_path, torn).is_err() {
+        return None;
+    }
+    let sidecar = serde_json::json!({
+        "schema": "lucidota-receipt/1",
+        "kind": "eventd.torn_tail_evidence",
+        "ts": now_iso(),
+        "outbox": path.display().to_string(),
+        "torn_bytes": torn.len(),
+        "torn_sha256": sha,
+        "repair_action": action,
+        "evidence_file": bin_path.display().to_string(),
+    });
+    let _ = std::fs::write(
+        dir.join(format!("{}.json", stem)),
+        format!("{}\n", sidecar),
+    );
+    Some(bin_path)
+}
+
+/// WAVE1A (2026-12-04): startup torn-tail recovery on the outbox.
+/// A kill -9 mid-append can leave a partial final line; before this, the
+/// daemon resumed appending after the torn bytes, permanently corrupting
+/// that record for every offset-based consumer. Runs once at startup,
+/// before any watch spawns, so there is no concurrent writer.
+/// The torn bytes are preserved as evidence (raw .bin + sha256 sidecar)
+/// BEFORE truncation — they are never destroyed silently.
+fn recover_outbox_torn_tail(path: &Path) -> Option<TornTailReport> {
+    use sha2::{Digest, Sha256};
+    use std::io::Write as _;
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return None, // no outbox yet: nothing to recover
+    };
+    let sha_of = |torn: &[u8]| {
+        let mut h = Sha256::new();
+        h.update(torn);
+        format!("{:x}", h.finalize())
+    };
+    match torn_tail_action(&bytes) {
+        TornTail::Clean => None,
+        TornTail::CompleteLine => {
+            let torn = &bytes[bytes.iter().rposition(|&b| b == b'\n').map(|i| i + 1).unwrap_or(0)..];
+            let evidence = preserve_torn_evidence(path, torn, "complete_line_terminated");
+            if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(path) {
+                let _ = f.write_all(b"\n");
+                warn!(outbox = %path.display(), torn_sha256 = %sha_of(torn), "outbox torn-tail: terminated complete trailing line (evidence preserved)");
+            }
+            Some(TornTailReport {
+                action: "complete_line_terminated".into(),
+                torn_bytes: torn.len(),
+                torn_sha256: sha_of(torn),
+                evidence_path: evidence,
+            })
+        }
+        TornTail::Truncate { keep_len } => {
+            let torn = &bytes[keep_len..];
+            let removed = torn.len();
+            let evidence = preserve_torn_evidence(path, torn, "truncate_incomplete");
+            if evidence.is_none() {
+                warn!(outbox = %path.display(), "outbox torn-tail: evidence preservation FAILED; truncating anyway to keep the outbox parseable, torn bytes survive only in this log's sha256");
+            }
+            if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+                if f.set_len(keep_len as u64).is_ok() {
+                    warn!(
+                        outbox = %path.display(),
+                        removed_bytes = removed,
+                        kept_bytes = keep_len,
+                        "outbox torn-tail: truncated incomplete trailing line (evidence preserved)"
+                    );
+                }
+            }
+            Some(TornTailReport {
+                action: "truncate_incomplete".into(),
+                torn_bytes: removed,
+                torn_sha256: sha_of(torn),
+                evidence_path: evidence,
+            })
+        }
+    }
+}
+
 async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
     let mut cfg = load_config(&cfg_path, args)?;
     // normalize state dir early
@@ -877,6 +1492,8 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
         source: e,
     })?;
     cfg.state_dir = state_dir.to_string_lossy().to_string();
+    // Torn-tail recovery must precede the first emit and any reload loop.
+    recover_outbox_torn_tail(&expand(&cfg.outbox));
     let started = jiff::Timestamp::now();
     info!(
         watches = cfg.watch.len(),
@@ -884,25 +1501,32 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
         webhook = !cfg.webhook_url.trim().is_empty(),
         "eventd starting"
     );
-    // Signal witness: without handlers, SIGTERM/SIGINT/SIGHUP terminate this
-    // process with no log line at all (both 2026-11-22 deaths were traceless
-    // for exactly this reason). Log the signal, then exit 128+signo so the
+    // Signal witness (INX-045): without handlers, SIGTERM/SIGINT/SIGHUP
+    // terminate this process with no log line at all (both 2026-11-22 deaths
+    // were traceless for exactly this reason). A SA_SIGINFO sigaction — not
+    // tokio::signal, whose recv() discards siginfo — captures the SENDER pid
+    // (si_pid), writes one async-signal-safe witness line naming signal +
+    // sender pid to the daemon log fd and fd 2, then _exit(128+signo) so the
     // supervisor's records also carry the cause. SIGKILL cannot be witnessed
     // in-process; heartbeat.mem + the governor are the evidence path there.
-    tokio::spawn(async {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
-        let mut int = signal(SignalKind::interrupt()).expect("SIGINT handler");
-        let mut hup = signal(SignalKind::hangup()).expect("SIGHUP handler");
-        let (name, code) = tokio::select! {
-            _ = term.recv() => ("SIGTERM", 143),
-            _ = int.recv() => ("SIGINT", 130),
-            _ = hup.recv() => ("SIGHUP", 129),
-        };
-        error!(signal = name, "eventd killed by signal — terminating");
-        std::process::exit(code);
-    });
+    install_signal_witness(&state_dir);
+    // Shared across reload loops: in-flight depth and the dedup set are
+    // daemon-lifetime state, not per-config state.
+    let in_flight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = std::sync::Arc::new(Mutex::new(seed_seen_from_outbox(
+        &expand(&cfg.outbox),
+        cfg.dedup_window_secs,
+    )));
     loop {
+        let bp = backpressure::Backpressure::new(
+            cfg.bp_max_queued,
+            cfg.bp_elevated_pct,
+            cfg.bp_critical_pct,
+        )
+        .unwrap_or_else(|| {
+            warn!("invalid backpressure config; falling back to 64/70/90");
+            backpressure::Backpressure::new(64, 70, 90).expect("static bounds are valid")
+        });
         let ctx = Arc::new(Ctx {
             cfg: cfg.clone(),
             state_dir: state_dir.clone(),
@@ -910,11 +1534,18 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
             outbox_lock: Mutex::new(()),
             started,
             webhook: Webhook::new(&cfg),
+            bp,
+            in_flight: in_flight.clone(),
+            seen: seen.clone(),
         });
         if let Some(parent) = ctx.outbox.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
-        let (stop_tx, mut stop_rx) = mpsc::channel::<()>(1);
+        // Payload distinguishes the two lifecycle requests (BUGHUNT-TRANSPORT
+        // 2026-11-24): false = reload, true = stop. Previously both sent ()
+        // and the loop treated every message as a reload, so the documented
+        // {"cmd":"stop"} never stopped anything.
+        let (stop_tx, mut stop_rx) = mpsc::channel::<bool>(1);
         let mut handles = spawn_watches(ctx.clone()).await;
         handles.push(tokio::spawn(heartbeat_task(ctx.clone())));
         let cfgp = cfg_path.clone();
@@ -928,10 +1559,14 @@ async fn run_daemon(cfg_path: PathBuf, args: &Args) -> anyhow::Result<()> {
         )));
 
         // wait for stop/reload signal
-        let reloaded = stop_rx.recv().await.is_some();
+        let stop_sig = stop_rx.recv().await;
         for h in handles {
             h.abort();
         }
+        if stop_sig == Some(true) {
+            break; // explicit {"cmd":"stop"}: graceful shutdown, as documented
+        }
+        let reloaded = stop_sig.is_some();
         if reloaded {
             match load_config(&cfg_path, args) {
                 Ok(new) => {
@@ -989,16 +1624,23 @@ fn cmd_check(cfg_path: &Path, args: &Args) {
                     // run=true is allowed (emit-only watches)
                 }
             }
+            let ok = problems.is_empty();
             println!(
                 "{}",
                 serde_json::json!({
-                    "ok": problems.is_empty(),
+                    "ok": ok,
                     "watches": cfg.watch.len(),
                     "problems": problems,
                     "outbox": cfg.outbox,
                     "state_dir": cfg.state_dir,
                 })
             );
+            // WAVE1A (2026-12-04): a config with problems must never exit 0.
+            // Until now --check printed ok:false but returned success, so
+            // supervision/CI reading only the exit code saw a healthy config.
+            if !ok {
+                std::process::exit(1);
+            }
         }
         Err(e) => {
             println!("{}", serde_json::json!({"ok": false, "error": e.to_string()}));
@@ -1084,6 +1726,26 @@ mod tests {
     }
 
     #[test]
+    fn tail_str_multibyte_boundary_does_not_panic() {
+        // BUGHUNT-TRANSPORT (2026-11-24): action output is arbitrary bytes
+        // from subprocesses; a multibyte char straddling the cut point made
+        // tail_str panic, silently killing the calling watch task.
+        let s = "é".repeat(3000); // 6000 bytes, 2 bytes per char
+        let out = tail_str(&s, 4001); // raw cut lands mid-char
+        assert!(out.starts_with("...[truncated]...\n"));
+        assert!(out.ends_with("é"));
+    }
+
+    #[test]
+    fn head_str_multibyte_boundary_does_not_panic() {
+        // Same defect class at the ledger watch's 500-byte line truncation.
+        let s = "é".repeat(400); // 800 bytes
+        let out = head_str(&s, 501); // raw cut lands mid-char
+        assert_eq!(out.len(), 500);
+        assert!(out.ends_with("é"));
+    }
+
+    #[test]
     fn now_iso_is_rfc3339_utc() {
         let ts = now_iso();
         let parsed: Result<jiff::Timestamp, _> = ts.parse();
@@ -1107,6 +1769,91 @@ mod tests {
         assert!(v.get("id").is_some(), "id field missing");
         assert_eq!(v["watch_id"], "w1");
         assert_eq!(v["kind"], "test.kind");
+    }
+
+    #[test]
+    fn torn_tail_clean_when_newline_terminated() {
+        assert_eq!(torn_tail_action(b""), TornTail::Clean);
+        assert_eq!(torn_tail_action(b"{\"a\":1}\n"), TornTail::Clean);
+    }
+
+    #[test]
+    fn torn_tail_truncates_partial_line() {
+        let bytes = b"{\"a\":1}\n{\"b\":2";
+        assert_eq!(
+            torn_tail_action(bytes),
+            TornTail::Truncate { keep_len: 8 }
+        );
+        // no newline at all: the whole file is one torn line
+        assert_eq!(
+            torn_tail_action(b"{\"b\":2"),
+            TornTail::Truncate { keep_len: 0 }
+        );
+    }
+
+    #[test]
+    fn torn_tail_completes_unterminated_valid_line() {
+        assert_eq!(torn_tail_action(b"{\"a\":1}"), TornTail::CompleteLine);
+    }
+
+    #[test]
+    fn torn_tail_recovery_preserves_evidence_before_truncating() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("events.jsonl");
+        std::fs::write(&p, b"{\"a\":1}\n{\"b\":2").unwrap();
+        let rep = recover_outbox_torn_tail(&p).expect("report");
+        assert_eq!(rep.action, "truncate_incomplete");
+        assert_eq!(rep.torn_bytes, 6);
+        // file repaired to exactly the last complete line
+        assert_eq!(std::fs::read(&p).unwrap(), b"{\"a\":1}\n");
+        // evidence file holds the exact torn bytes, hash matches report
+        let ev = rep.evidence_path.expect("evidence path");
+        let raw = std::fs::read(&ev).unwrap();
+        assert_eq!(raw, b"{\"b\":2");
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(&raw);
+        assert_eq!(format!("{:x}", h.finalize()), rep.torn_sha256);
+    }
+
+    #[test]
+    fn backpressure_matches_fabric_decision_semantics() {
+        // fabric-graph/backpressure.rs test vectors (bounds 100/70/90)
+        let bp = backpressure::Backpressure::new(100, 70, 90).unwrap();
+        assert_eq!(bp.level(69), backpressure::PressureLevel::Normal);
+        assert_eq!(bp.level(70), backpressure::PressureLevel::Elevated);
+        assert_eq!(bp.level(90), backpressure::PressureLevel::Critical);
+        assert_eq!(bp.admit(99), backpressure::Admission::Admit);
+        assert_eq!(bp.admit(100), backpressure::Admission::RejectBackpressure);
+        assert!(backpressure::Backpressure::new(0, 70, 90).is_none());
+        assert!(backpressure::Backpressure::new(100, 90, 90).is_none());
+        assert!(backpressure::Backpressure::new(100, 70, 101).is_none());
+    }
+
+    #[test]
+    fn backlog_cap_refuses_at_limit() {
+        assert!(backlog_admits(0, 100));
+        assert!(backlog_admits(99, 100));
+        assert!(!backlog_admits(100, 100));
+        assert!(!backlog_admits(10_000, 100));
+    }
+
+    #[test]
+    fn event_digest_is_content_identity_not_id() {
+        // Same content -> same digest (this is what makes duplicate
+        // delivery detectable despite fresh random event ids).
+        assert_eq!(
+            event_digest("w1", "k", 2, "out"),
+            event_digest("w1", "k", 2, "out")
+        );
+        assert_ne!(
+            event_digest("w1", "k", 2, "out"),
+            event_digest("w1", "k", 2, "different")
+        );
+        assert_ne!(
+            event_digest("w1", "k", 2, "out"),
+            event_digest("w2", "k", 2, "out")
+        );
     }
 
     #[test]
