@@ -625,3 +625,27 @@ debounce_secs = 5
 run = "python3 ~/workspace/abolish-bureaucracy/census/reconciliation/caprecon.py run --derived /home/hatch/workspace/sun-eater/closure-matrix.jsonl:capability"
 emit_kind = "capreg.reconciliation"
 action_timeout_secs = 60
+
+# --- estate-backup sweep (POLICY AS CODE, 2026-12-05): the backup tool's
+# registry changing is the event; the sweep is the action. Events primary,
+# timers backstop-only. The watch sits on the tool's append-only
+# sweep-trigger.log (one line appended per registry save), NOT on
+# registry.json itself: the registry is replaced by atomic rename on
+# every save, an inotify file watch follows the inode, and after one
+# rename-over it would sit on an unlinked inode and never fire again
+# (observed live 2026-12-05 — exactly one fire per daemon arm). The
+# action is a DETACHED launch: this watch's action timeout is 1800s
+# and a full carry can run for hours, so the action only starts the
+# sweep (setsid/nohup, output to the tool's sweep.log) and returns;
+# the sweep runs to completion under its own single-flight flock.
+# The sweep sequence lives in the tool's sweep-state.json, NOT in
+# registry.json, so a sweep's own bookkeeping never re-triggers this
+# watch; a no-change sweep appends nothing and fires nothing.
+[[watch]]
+id = "estate-backup-registry"
+kind = "file"
+paths = ["~/workspace/estate-backup/sweep-trigger.log"]
+debounce_secs = 30
+run = "setsid nohup ~/workspace/estate-backup/bin/estate-backup sweep >> ~/workspace/estate-backup/sweep.log 2>&1 < /dev/null &"
+emit_kind = "estate.backup"
+action_timeout_secs = 1800

@@ -1,0 +1,15 @@
+[Unit]
+Description=eventd supervisor (eventd-supervise) — flock supervisor for the eventd daemon
+After=network.target
+Wants=network.target
+
+[Service]
+Type=simple
+ExecStart=/home/hatch/workspace/eventd/target/release/eventd-supervise
+WorkingDirectory=/home/hatch/workspace/eventd
+Environment=HOME=/home/hatch
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

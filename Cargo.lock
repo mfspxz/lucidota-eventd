@@ -503,6 +503,7 @@ dependencies = [
  "clap",
  "config",
  "jiff",
+ "libc",
  "notify",
  "rand",
  "ref-entropy-source",
